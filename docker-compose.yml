@@ -1,32 +1,10 @@
 services:
   openmaic:
-    # Default to this fork's prebuilt GHCR image. `docker compose up` uses an
-    # existing local image, otherwise pulls this tag; if the pull fails, Compose
-    # falls back to the build below. Run `docker compose pull` for the newest
-    # `latest`, or set OPENMAIC_IMAGE to pin a sha-<commit> tag. Explicit local
-    # builds still work with `docker compose up --build`.
+    # GHCR-only: this service has no build section. `latest` tracks main; pin
+    # a build with OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>, or
+    # set OPENMAIC_PULL_POLICY=missing to reuse the already-pulled local image.
     image: ${OPENMAIC_IMAGE:-ghcr.io/realkiro/openmaic:latest}
-    pull_policy: ${OPENMAIC_PULL_POLICY:-missing}
-    build: &app-build
-      context: .
-      args:
-        - DEBIAN_MIRROR=${DEBIAN_MIRROR:-}
-        - NPM_REGISTRY=${NPM_REGISTRY:-}
-        - INTERACTIVE_ASSET_BASE_URL=${INTERACTIVE_ASSET_BASE_URL:-}
-        # NEXT_PUBLIC_* values are compiled into the browser bundle. Empty values
-        # follow each feature's documented default; explicit build-time overrides
-        # can be supplied on the command line.
-        # env_file below does not feed build args.
-        - ALLOWED_FRAME_ANCESTORS=${ALLOWED_FRAME_ANCESTORS:-}
-        - NEXT_PUBLIC_MAIC_EDITOR_ENABLED=${NEXT_PUBLIC_MAIC_EDITOR_ENABLED:-}
-        - NEXT_PUBLIC_PI_CHAT_ENABLED=${NEXT_PUBLIC_PI_CHAT_ENABLED:-}
-        - NEXT_PUBLIC_COURSEWARE_REFERENCE_ENABLED=${NEXT_PUBLIC_COURSEWARE_REFERENCE_ENABLED:-}
-        - NEXT_PUBLIC_SHOW_VOCATIONAL_TEST_UI=${NEXT_PUBLIC_SHOW_VOCATIONAL_TEST_UI:-}
-        - NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=${NEXT_PUBLIC_ENABLE_VIDEO_EXPORT:-}
-        - NEXT_PUBLIC_VIDEO_EXPORT_CTA_DESTINATION=${NEXT_PUBLIC_VIDEO_EXPORT_CTA_DESTINATION:-}
-        - NEXT_PUBLIC_WORKBENCH_ENABLED=${NEXT_PUBLIC_WORKBENCH_ENABLED:-}
-        # Previous name of NEXT_PUBLIC_WORKBENCH_ENABLED, still read for one release.
-        - NEXT_PUBLIC_PRO_WORKBENCH_ENABLED=${NEXT_PUBLIC_PRO_WORKBENCH_ENABLED:-}
+    pull_policy: ${OPENMAIC_PULL_POLICY:-always}
     # Published on loopback by default: the single-user owner (see
     # docker-compose.defaults.env) serves one course library to every request,
     # so only this machine should reach it. To publish on the network, set
@@ -91,8 +69,7 @@ services:
     profiles:
       - runtime
     image: ${OPENMAIC_IMAGE:-ghcr.io/realkiro/openmaic:latest}
-    pull_policy: ${OPENMAIC_PULL_POLICY:-missing}
-    build: *app-build
+    pull_policy: ${OPENMAIC_PULL_POLICY:-always}
     command: ['node', '--enable-source-maps', 'runtime/run.mjs']
     env_file: *app-env-file
     depends_on: *app-depends-on

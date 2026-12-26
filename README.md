@@ -367,13 +367,13 @@ Pushes to `main` and `v*` tags publish a production image through the [`Publish 
 docker pull ghcr.io/realkiro/openmaic:latest
 ```
 
-`docker-compose.yml` defaults to that image (`OPENMAIC_IMAGE`, default `ghcr.io/realkiro/openmaic:latest`) and pulls it when it is not present locally. To update a Compose deployment to the newest build:
+`docker-compose.yml` uses only that image (`OPENMAIC_IMAGE`, default `ghcr.io/realkiro/openmaic:latest`) and always pulls it from GHCR — there is no build section. To update a Compose deployment to the newest build:
 
 ```bash
 docker compose pull && docker compose up -d
 ```
 
-To build from the checkout instead, run `docker compose up -d --build`; build-time variables (`DEBIAN_MIRROR`, `NPM_REGISTRY`, `NEXT_PUBLIC_*`) apply only to that local build, while the GHCR image uses the repository Variables configured for the workflow. The workflow derives the image name from `github.repository`, so another fork publishes to `ghcr.io/<owner>/<repo>:latest`. Every build also gets a `sha-<commit>` tag, `v*` tags are published under the same version string, and `OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>` pins a Compose deployment to one build. If the package is private, run `docker login ghcr.io -u <your-account>` with a token that has `read:packages`. The runtime configuration is the same as for a locally built image (see the [Deployment guide](packages/docs/content/docs/deployment.mdx)).
+Compose never builds from the checkout; if the GHCR pull fails, startup fails. Build-time variables (`DEBIAN_MIRROR`, `NPM_REGISTRY`, `NEXT_PUBLIC_*`) come from the repository Variables used by the workflow — change them in GitHub Actions settings and re-run the workflow. The workflow derives the image name from `github.repository`, so another fork publishes to `ghcr.io/<owner>/<repo>:latest`. Every build also gets a `sha-<commit>` tag, `v*` tags are published under the same version string, and `OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>` pins a Compose deployment to one build. If the package is private, run `docker login ghcr.io -u <your-account>` with a token that has `read:packages`. The runtime configuration is the same as for a locally built image (see the [Deployment guide](packages/docs/content/docs/deployment.mdx)).
 
 The Compose file is a **personal installation**: it runs in [single-user mode](#server-backed-persistence-postgresql) (every browser sees one shared library) and listens on `127.0.0.1:3000` only. To serve other machines, protect it first:
 
@@ -393,9 +393,9 @@ The Compose file is a **personal installation**: it runs in [single-user mode](#
 <details>
 <summary><b>Slow-network / China build acceleration</b></summary>
 
-Docker builds support two optional build arguments. Both are empty by default,
-so the standard command above keeps using the upstream Debian and npm
-registries.
+Image builds (the GHCR workflow and a manual `docker build`) support two
+optional build arguments. Both are empty by default, so published images use
+the upstream Debian and npm registries.
 
 - `DEBIAN_MIRROR` is a Debian mirror hostname without `http://`.
 - `NPM_REGISTRY` is a complete npm registry URL.
@@ -404,15 +404,7 @@ Use public mirror endpoints only. Do not embed usernames, passwords, or access
 tokens in these build arguments because Docker may record them in image metadata
 or build provenance.
 
-With Docker Compose:
-
-```bash
-DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn \
-NPM_REGISTRY=https://registry.npmmirror.com \
-docker compose up --build
-```
-
-For a direct image build:
+For the GHCR workflow, set `DEBIAN_MIRROR` and `NPM_REGISTRY` as repository Variables and re-run `Publish main image to GHCR`; Compose itself never builds. For a direct image build:
 
 ```bash
 docker build \
@@ -576,7 +568,7 @@ If the executables are unavailable, the local extractor is skipped. A configured
 
 The "Export Video" menu builds a self-contained [Hyperframes](https://www.npmjs.com/package/@hyperframes/producer) project entirely in the browser. Turning that into an MP4 needs Chromium + FFmpeg on Node 24, so it runs in an isolated `render-service` container rather than the app.
 
-It's opt-in. Start it with the `video-export` compose profile:
+It's opt-in. Start it with the `video-export` compose profile (the app image is pulled from GHCR; only this optional render-service is built locally):
 
 ```bash
 docker compose --profile video-export up --build

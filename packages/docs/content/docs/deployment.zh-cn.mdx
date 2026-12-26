@@ -36,7 +36,7 @@ cp .env.example .env.local
 docker compose pull && docker compose up -d
 ```
 
-本 fork 的预构建镜像发布在 `ghcr.io/realkiro/openmaic:latest`，`docker-compose.yml` 默认使用该镜像（`OPENMAIC_IMAGE`），本地不存在时会从 GHCR 拉取。更新部署用 `docker compose pull && docker compose up -d`，本地构建用 `docker compose up -d --build`。每次构建另有 `sha-<commit>` 标签，可用 `OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>` 固定版本。
+本 fork 的预构建镜像发布在 `ghcr.io/realkiro/openmaic:latest`，`docker-compose.yml` 只使用该镜像（`OPENMAIC_IMAGE`）并始终从 GHCR 拉取，不包含构建配置；拉取失败时启动也会失败。更新部署用 `docker compose pull && docker compose up -d`。每次构建另有 `sha-<commit>` 标签，可用 `OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>` 固定版本。
 
 默认 Compose 部署会启动 OpenMAIC 应用和 PostgreSQL 两个容器，自动配置两者之间的 `DATABASE_URL`，并挂载 `openmaic-data` 与 `openmaic-postgres` 数据卷。其他 provider 和功能按需配置，详见[配置说明](./configuration.mdx)。
 
@@ -48,14 +48,7 @@ docker compose pull && docker compose up -d
 docker exec -u root <container> chown -R 1001:1001 /app/data
 ```
 
-`NEXT_PUBLIC_*` 功能开关会在 Docker 构建时注入，不能只写在运行时的 `.env.local` 中；GHCR 镜像使用发布工作流中配置的仓库 Variables。若要在本地构建时启用视频导出：
-
-```bash
-NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=true \
-docker compose --profile video-export up -d --build
-```
-
-其他客户端功能开关也可以用同样方式传入。若使用 `docker build`，请改用对应的 `--build-arg`。
+`NEXT_PUBLIC_*` 功能开关会在 Docker 构建时注入，不能只写在运行时的 `.env.local` 中；GHCR 镜像使用发布工作流中配置的仓库 Variables。需要某个开关（例如 `NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=true`）时，在仓库 Variables 中设置后重新运行 `Publish main image to GHCR` 并拉取新镜像；Compose 本身不执行构建。若单独用 `docker build` 构建自定义镜像，请传入对应的 `--build-arg`。
 
 使用 `openmaic.yml` 时，把它挂载到应用的工作目录；也可以挂载到其他位置，并用 `OPENMAIC_CONFIG` 指向它：
 
@@ -140,7 +133,7 @@ PostgreSQL 数据保存在 `openmaic-postgres` volume 中。`PERSISTENCE_POSTGRE
 
 | 部署方式 | 操作 |
 | --- | --- |
-| `docker compose` | 拉取新版本：`docker compose pull && docker compose up -d`（仅本地构建时加 `--build`）。通过 `openmaic.yml` 或模型设置配置服务商和槽位。 在每个存有本地课程的浏览器中打开一次应用，完成导入。 如果 `.env.local` 设置了 `PERSISTENCE_SHARED_OWNER_ID`，还要设置 `OWNER_SINGLE_USER=false`：Compose 现在默认以单用户模式启动。此前的服务端部署中属于匿名所有者的课程不会自动合并给单用户，需要在创建它们的每个浏览器中用 `POST /api/identity/claim` 认领（打开浏览器只会导入它在本地保存的数据）。 |
+| `docker compose` | 拉取新版本：`docker compose pull && docker compose up -d`。通过 `openmaic.yml` 或模型设置配置服务商和槽位。 在每个存有本地课程的浏览器中打开一次应用，完成导入。 如果 `.env.local` 设置了 `PERSISTENCE_SHARED_OWNER_ID`，还要设置 `OWNER_SINGLE_USER=false`：Compose 现在默认以单用户模式启动。此前的服务端部署中属于匿名所有者的课程不会自动合并给单用户，需要在创建它们的每个浏览器中用 `POST /api/identity/claim` 认领（打开浏览器只会导入它在本地保存的数据）。 |
 | `pnpm start` + 自己的 PostgreSQL | 停止服务，拉取新版本，运行 `pnpm install` 和 `pnpm build`，然后在同一个工作目录里用 `pnpm start` 重新启动，这样会保留 `data/`。设置 `DATABASE_URL`、身份模式；多个实例共用数据库时设置 `OPENMAIC_SECRET_KEY`，并且多个实例还需要共用同一个数据目录（见[必需配置](#必需配置)）。模型设置、`MODEL_ROUTES` 和浏览器中的课程同上一行。 |
 | Vercel | 留在 1.1.x，或迁移到使用同一数据库的常驻主机（见下文）。 |
 | Skill / API | 按更新后的 `openmaic` skill 操作：以同一所有者上传资料、提交并轮询。 |

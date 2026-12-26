@@ -35,16 +35,16 @@ and `v*` tags. This fork publishes to `ghcr.io/realkiro/openmaic:latest`:
 docker pull ghcr.io/realkiro/openmaic:latest
 ```
 
-`docker-compose.yml` defaults to that image (`OPENMAIC_IMAGE`, default
-`ghcr.io/realkiro/openmaic:latest`) and pulls it when it is absent locally.
-Update with `docker compose pull && docker compose up -d`, or build from the
-checkout with `docker compose up -d --build`. The workflow derives the name
+`docker-compose.yml` uses only that image (`OPENMAIC_IMAGE`, default
+`ghcr.io/realkiro/openmaic:latest`) and always pulls it from GHCR; it has no
+build section, so a failed pull fails startup. Update with
+`docker compose pull && docker compose up -d`. The workflow derives the name
 from `github.repository`, so another fork publishes to
 `ghcr.io/<owner>/<repo>:latest`. Every build also gets a `sha-<commit>` tag;
 pin one with `OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>`. If the
 package is private, authenticate with `docker login ghcr.io -u <owner>` using
 a token that has `read:packages`. The image needs the same runtime
-configuration as a locally built one.
+configuration as any other deployment.
 
 We recommend the repository's Docker Compose configuration:
 
@@ -64,14 +64,7 @@ The image creates the volume's data directory with the runtime user's ownership,
 docker exec -u root <container> chown -R 1001:1001 /app/data
 ```
 
-`NEXT_PUBLIC_*` feature flags are injected at Docker build time and cannot be set only in the runtime `.env.local`. The GHCR image compiles them from the repository Variables used by the publish workflow. To set them in a local build, for example to enable video export:
-
-```bash
-NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=true \
-docker compose --profile video-export up -d --build
-```
-
-Other client-side feature flags can be passed in the same way. When using `docker build`, use the corresponding `--build-arg` options instead.
+`NEXT_PUBLIC_*` feature flags are injected at Docker build time and cannot be set only in the runtime `.env.local`. The GHCR image compiles them from the repository Variables used by the publish workflow; set a variable (for example `NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=true`), then re-run `Publish main image to GHCR` and pull the new image. Compose itself never builds. For a separately built custom image, pass the corresponding `--build-arg` options to `docker build`.
 
 To use `openmaic.yml`, mount it at the app's working directory, or anywhere else with `OPENMAIC_CONFIG` pointing at it:
 
@@ -201,7 +194,7 @@ Earlier releases could keep courses in the browser (IndexedDB). That mode is gon
 
 | Deployment | Do |
 | --- | --- |
-| `docker compose` | Pull the new release with `docker compose pull` and run `docker compose up -d` (use `--build` only for a local build). Configure providers and slots in `openmaic.yml` or Model Settings. Open the app once in each browser that has local courses, so they are imported. If `.env.local` sets `PERSISTENCE_SHARED_OWNER_ID`, also set `OWNER_SINGLE_USER=false`: Compose now starts in single-user mode. Courses an earlier server-backed deployment kept for anonymous owners are not merged into the single user automatically; claim them with `POST /api/identity/claim` from each browser that created them (opening a browser imports only what it kept locally). |
+| `docker compose` | Pull the new release with `docker compose pull` and run `docker compose up -d`. Configure providers and slots in `openmaic.yml` or Model Settings. Open the app once in each browser that has local courses, so they are imported. If `.env.local` sets `PERSISTENCE_SHARED_OWNER_ID`, also set `OWNER_SINGLE_USER=false`: Compose now starts in single-user mode. Courses an earlier server-backed deployment kept for anonymous owners are not merged into the single user automatically; claim them with `POST /api/identity/claim` from each browser that created them (opening a browser imports only what it kept locally). |
 | `pnpm start` with your own PostgreSQL | Stop the server, pull the new release, run `pnpm install` and `pnpm build`, and start it again with `pnpm start` in the same working directory, so it keeps `data/`. Set `DATABASE_URL`, an identity mode, and `OPENMAIC_SECRET_KEY` when several instances share the database; several instances also need one shared data directory (see [Required configuration](#required-configuration)). Model settings, `MODEL_ROUTES` and browser courses as in the row above. |
 | Vercel | Stay on 1.1.x, or move to a long-running host with the same database (below). |
 | Skill / API | Follow the updated `openmaic` skill: upload materials, submit, and poll as the same owner. |

@@ -311,13 +311,13 @@ docker compose pull && docker compose up -d
 docker pull ghcr.io/realkiro/openmaic:latest
 ```
 
-`docker-compose.yml` 默认使用该镜像（`OPENMAIC_IMAGE`，默认 `ghcr.io/realkiro/openmaic:latest`），本地不存在时会从 GHCR 拉取。更新 Compose 部署到最新构建：
+`docker-compose.yml` 只使用该镜像（`OPENMAIC_IMAGE`，默认 `ghcr.io/realkiro/openmaic:latest`），并且每次启动都从 GHCR 拉取，不包含任何构建配置。更新 Compose 部署到最新构建：
 
 ```bash
 docker compose pull && docker compose up -d
 ```
 
-仍需本地构建时执行 `docker compose up -d --build`；`DEBIAN_MIRROR`、`NPM_REGISTRY`、`NEXT_PUBLIC_*` 等构建期变量只对本地构建生效，GHCR 镜像使用仓库 Actions Variables 中配置的值。每次构建还会有 `sha-<commit>` 标签，可用 `OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>` 固定版本。镜像包若为私有，先执行 `docker login ghcr.io -u <账号>`（令牌需 `read:packages` 权限）。
+Compose 不会从源码本地构建；GHCR 拉取失败时启动也会失败。`DEBIAN_MIRROR`、`NPM_REGISTRY`、`NEXT_PUBLIC_*` 等构建期变量来自仓库 Actions Variables，修改后请在 GitHub 上重新运行发布工作流。每次构建还会有 `sha-<commit>` 标签，可用 `OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>` 固定版本。镜像包若为私有，先执行 `docker login ghcr.io -u <账号>`（令牌需 `read:packages` 权限）。
 
 Compose 文件默认是**个人安装**：以[单用户模式](#服务端持久化postgresql)运行（所有浏览器看到同一个课程库），且只监听 `127.0.0.1:3000`。要让其他机器访问，请先加上保护：
 
@@ -337,8 +337,8 @@ Compose 文件默认是**个人安装**：以[单用户模式](#服务端持久�
 <details>
 <summary><b>慢速网络 / 中国大陆构建加速</b></summary>
 
-Docker 构建支持两个可选参数。两者默认均为空，因此上面的标准命令仍会使用
-Debian 和 npm 的上游软件源。
+镜像构建（GHCR 工作流以及手动 `docker build`）支持两个可选参数。两者默认均为空，
+因此发布的镜像仍会使用 Debian 和 npm 的上游软件源。
 
 - `DEBIAN_MIRROR` 接收不带 `http://` 的 Debian 镜像站主机名。
 - `NPM_REGISTRY` 接收完整的 npm registry URL。
@@ -346,15 +346,7 @@ Debian 和 npm 的上游软件源。
 这些构建参数仅用于公共镜像地址。请勿在其中嵌入用户名、密码或访问令牌，因为
 Docker 可能把构建参数记录到镜像元数据或构建证明中。
 
-使用 Docker Compose：
-
-```bash
-DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn \
-NPM_REGISTRY=https://registry.npmmirror.com \
-docker compose up --build
-```
-
-直接构建镜像：
+GHCR 工作流请在仓库 Actions Variables 中设置 `DEBIAN_MIRROR` 和 `NPM_REGISTRY`，然后重新运行 `Publish main image to GHCR`；Compose 本身不执行构建。直接构建镜像：
 
 ```bash
 docker build \
@@ -479,7 +471,7 @@ slots:
 
 “导出视频”菜单在浏览器内构建一个自包含的 [Hyperframes](https://www.npmjs.com/package/@hyperframes/producer) 项目。要把它变成 MP4 需要 Chromium + FFmpeg（Node 24），因此运行在独立的 `render-service` 容器中，而不在应用内。
 
-它是可选的，通过 `video-export` compose profile 启动：
+它是可选的，通过 `video-export` compose profile 启动（应用镜像仍从 GHCR 拉取，只有这个可选的渲染服务在本地构建）：
 
 ```bash
 docker compose --profile video-export up --build
