@@ -85,7 +85,9 @@ list before it answers, and sends a command whose answer was lost once more with
 the same `Idempotency-Key`. Opening a course still uses
 `/api/persistence/**` and `/api/stages/{id}/**`; saving one goes through
 `POST /v1/courses/{id}/edit` and adding one with its content through
-`POST /v1/courses/{id}/create` (`lib/course-saving`).
+`POST /v1/courses/{id}/create` (`lib/course-saving`). There is no other way to
+write what is in a course over HTTP: `/api/persistence/documents/**` answers reads
+and 405 to everything else.
 
 The skills (`lib/workbench/agent-skills-client.ts`), the custom agents
 (`lib/orchestration/registry/client.ts`), the usage page and what a generation can
@@ -522,6 +524,15 @@ export, and kept in the same table.
   is as large as one that can be imported, 1 GiB, with files of up to 200 MB; a
   larger course fails with `EXPORT_TOO_LARGE`. A Runtime makes two files at a
   time, and starts one over that was interrupted.
+- **Formats.** `course-package` is the course to import again; `pptx` the slides;
+  `resource-pack` a ZIP of these and the interactive pages; `html` a page that
+  plays without a network; `script-md` and `script-docx` the narration.
+  `language` is that of the words around the course; `placeholders:
+  false` leaves out the slides that stand for pages PowerPoint cannot show, and
+  `narration: true` puts recorded narration and videos into the page. A page that
+  is too large for one file becomes a ZIP, so read `name` once it is done. The
+  media of a PowerPoint file can have 400 MB together. A format there is nothing
+  for (no slides, no narration) fails with `EXPORT_EMPTY`.
 - **What the file lacks** is in `notices`: how much media is not there any more,
   and the hosts interactive pages still load from. What such a page loads is put
   into it where possible, through the SSRF guard: 8 MiB for one file, 32 MiB and
