@@ -63,6 +63,11 @@ export interface SandboxLifecycleCapabilities {
   readonly desktopStream: boolean;
 }
 
+export interface ProjectModelLaunch {
+  envs: Record<string, string>;
+  hostname: string;
+}
+
 export interface SandboxProvider {
   readonly capabilities: SandboxLifecycleCapabilities;
   exportWorkspace(
@@ -118,7 +123,11 @@ export interface SandboxProvider {
     write(data: Uint8Array): Promise<void>;
     close(): Promise<void>;
   }>;
-  create(operationId: string, profile: SandboxProfile): Promise<SandboxResource>;
+  create(
+    operationId: string,
+    profile: SandboxProfile,
+    launch?: ProjectModelLaunch,
+  ): Promise<SandboxResource>;
   /** Discovery must match the exact operation, not an owner-wide "first result". */
   find(operationId: string): Promise<SandboxResource[]>;
   inspect(resourceId: string, operationId: string): Promise<SandboxResource | null>;
@@ -160,6 +169,8 @@ export interface SandboxProvider {
     id: string,
     signal?: AbortSignal,
   ): Promise<SandboxCommandResult>;
+  /** Seal a missing receipt only if the original supervisor never claimed it. */
+  settleUnclaimedCommand?(resourceId: string, operationId: string, id: string): Promise<void>;
   cancelCommand(resourceId: string, operationId: string, id: string): Promise<void>;
   desktopScreenshot(resourceId: string, operationId: string): Promise<Uint8Array>;
   desktopAction(resourceId: string, operationId: string, action: DesktopAction): Promise<void>;

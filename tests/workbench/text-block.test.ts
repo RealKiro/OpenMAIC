@@ -39,6 +39,20 @@ const renderWorkspaceText = (
 };
 
 describe('Workbench assistant Markdown', () => {
+  it('renders an attribute-free underline in lesson prose only, preserving emphasis and code', () => {
+    const text =
+      '*Practice* <u title="omit" style="color:red">one **step**</u> with `<u>literal</u>`.';
+    const lesson = parseHTML(
+      renderToStaticMarkup(createElement(TextBlock, { text, variant: 'lesson' })),
+    ).document;
+    const underline = lesson.querySelector('u')!;
+    expect(underline.getAttributeNames()).toEqual([]);
+    expect(underline.querySelector('[data-streamdown="strong"]')?.textContent).toBe('step');
+    expect(lesson.querySelector('em')?.textContent).toBe('Practice');
+    expect(lesson.querySelector('code')?.textContent).toBe('<u>literal</u>');
+    expect(parseHTML(renderText(text)).document.querySelector('u')).toBeNull();
+  });
+
   it('adds presentation-only leads for standalone emphasis only in lessons, keeping inline emphasis and content intact', () => {
     const text =
       '**清单的工作方式**\n\n输入**事项**，再添加到清单。\n\n### 实现顺序\n\n1. 添加事项\n2. 删除事项';
@@ -164,7 +178,8 @@ $$`,
     const document = parseHTML(html).document;
     const link = document.querySelector('[data-testid="workbench-course-link-stage-1"]');
 
-    expect(link?.tagName).toBe('BUTTON');
+    expect(link?.tagName).toBe('A');
+    expect(link?.getAttribute('href')).toBe('/classroom/stage-1');
     expect(link?.textContent).toContain('Solving');
     expect(link?.querySelector('.katex')).not.toBeNull();
     expect(link?.querySelector('annotation')?.textContent).toBe('x^2');

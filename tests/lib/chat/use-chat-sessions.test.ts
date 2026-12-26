@@ -13,6 +13,7 @@ import {
   resumeSoftClosingSessionForFollowUp,
   resumeSoftClosingSessionWithoutMessage,
   runPiSingleRequest,
+  chatFailureText,
   isVisibleAgentOutput,
   doneHadAgentContent,
   shouldAwaitPresentationAction,
@@ -414,8 +415,14 @@ describe('lectureActionPersistParams', () => {
   });
 });
 
+/** Answers with the key; the only code with a sentence is a refused key. */
+const translate = (key: string) => {
+  if (key === 'errors.PROVIDER_AUTH_FAILED') return 'sentence of PROVIDER_AUTH_FAILED';
+  return /^(errors\.|hostErrors:)/.test(key) ? '' : key;
+};
+
 describe('runPiSingleRequest', () => {
-  it('waits for a drawing before presenting later narration and answers visibility queries meanwhile', async () => {
+  it('waits for a drawing before presenting later narration', async () => {
     let finishProjection!: () => void;
     const projection = new Promise<void>((resolve) => {
       finishProjection = resolve;
@@ -423,7 +430,6 @@ describe('runPiSingleRequest', () => {
     const events = [
       { type: 'whiteboard', data: { kind: 'projection', stageId: 'stage-1', lastSeq: 0 } },
       { type: 'text_delta', data: { content: 'The drawing shows the result.' } },
-      { type: 'whiteboard', data: { kind: 'visibility_query', stageId: 'stage-1', queryId: 'q1' } },
       { type: 'done', data: {} },
     ];
     const onEvent = vi.fn((event: StatelessEvent) => {
@@ -463,17 +469,12 @@ describe('runPiSingleRequest', () => {
     );
     try {
       await vi.waitFor(() =>
-        expect(onEvent.mock.calls.map(([event]) => event)).toEqual([events[0], events[2]]),
+        expect(onEvent.mock.calls.map(([event]) => event)).toEqual([events[0]]),
       );
       expect(onIterationEnd).not.toHaveBeenCalled();
       finishProjection();
       await request;
-      expect(onEvent.mock.calls.map(([event]) => event)).toEqual([
-        events[0],
-        events[2],
-        events[1],
-        events[3],
-      ]);
+      expect(onEvent.mock.calls.map(([event]) => event)).toEqual(events);
       expect(onIterationEnd).toHaveBeenCalledOnce();
     } finally {
       finishProjection();
@@ -482,62 +483,83 @@ describe('runPiSingleRequest', () => {
     }
   });
 
-  it('fails the turn on a stream error without waiting for a drawing that is still loading', async () => {
-    // The drawing never finishes loading.
-    const projection = new Promise<void>(() => {});
-    const events = [
-      { type: 'text_delta', data: { content: 'First part.' } },
-      { type: 'whiteboard', data: { kind: 'projection', stageId: 'stage-1', lastSeq: 0 } },
-      { type: 'text_delta', data: { content: 'Second part.' } },
-      { type: 'error', data: { message: 'Provider failed mid-turn' } },
-    ];
-    // Like the real consumer, an error event throws.
-    const onEvent = vi.fn((event: StatelessEvent) => {
-      if (event.type === 'whiteboard' && event.data.kind === 'projection') return projection;
-      if (event.type === 'error') throw new Error(event.data.message);
-    });
-    const onIterationEnd = vi.fn(async () => null);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        async () =>
-          new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')),
-      ),
-    );
-
-    try {
-      await expect(
-        runPiSingleRequest(
-          'session-1',
-          {
-            messages: [],
-            storeState: {
-              stage: null,
-              scenes: [],
-              currentSceneId: null,
-              mode: 'autonomous',
-              whiteboardOpen: false,
-            },
-            config: { agentIds: ['teacher'] },
-          },
-          new AbortController(),
-          'qa',
-          () => ({ onEvent, onIterationEnd }),
-          vi.fn(),
-          vi.fn(),
-          vi.fn(),
-          vi.fn(),
-          {},
-          (key) => key,
+  it.each([
+    { error: { message: 'Provider failed mid-turn' }, displayed: 'chat.error.streamInterrupted' },
+    {
+      error: { message: 'HTTP 401', errorCode: 'PROVIDER_AUTH_FAILED' },
+      displayed: 'sentence of PROVIDER_AUTH_FAILED',
+    },
+    {
+      error: {
+        message: 'Check your plan usage.',
+        errorCode: 'PROVIDER_ACTION_REQUIRED',
+        messageKey: 'settings.chatgptPlan.usageLimit',
+      },
+      displayed: 'settings.chatgptPlan.usageLimit',
+    },
+  ])(
+    'fails the turn with $displayed without waiting for a drawing that is still loading',
+    async ({ error, displayed }) => {
+      // The drawing never finishes loading.
+      const projection = new Promise<void>(() => {});
+      const events = [
+        { type: 'text_delta', data: { content: 'First part.' } },
+        { type: 'whiteboard', data: { kind: 'projection', stageId: 'stage-1', lastSeq: 0 } },
+        { type: 'text_delta', data: { content: 'Second part.' } },
+        { type: 'error', data: error },
+      ];
+      // Like the real consumer, an error event throws.
+      const onEvent = vi.fn((event: StatelessEvent) => {
+        if (event.type === 'whiteboard' && event.data.kind === 'projection') return projection;
+        if (event.type === 'error') throw new Error(event.data.message);
+      });
+      const onIterationEnd = vi.fn(async () => null);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')),
         ),
-      ).rejects.toThrow('Provider failed mid-turn');
-      // Narration queued behind the drawing is not presented.
-      expect(onEvent.mock.calls.map(([event]) => event)).toEqual([events[0], events[1], events[3]]);
-      expect(onIterationEnd).not.toHaveBeenCalled();
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
+      );
+
+      try {
+        await expect(
+          runPiSingleRequest(
+            'session-1',
+            {
+              messages: [],
+              storeState: {
+                stage: null,
+                scenes: [],
+                currentSceneId: null,
+                mode: 'autonomous',
+                whiteboardOpen: false,
+              },
+              config: { agentIds: ['teacher'] },
+            },
+            new AbortController(),
+            'qa',
+            () => ({ onEvent, onIterationEnd }),
+            vi.fn(),
+            vi.fn(),
+            vi.fn(),
+            vi.fn(),
+            {},
+            translate,
+          ),
+        ).rejects.toThrow(displayed);
+        // Narration queued behind the drawing is not presented.
+        expect(onEvent.mock.calls.map(([event]) => event)).toEqual([
+          events[0],
+          events[1],
+          { type: 'error', data: { ...error, message: displayed } },
+        ]);
+        expect(onIterationEnd).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it.each([
     ['qa', 'tool_calling_required', 'toolCallingRequired'],
@@ -1023,37 +1045,6 @@ describe('Pi Native whiteboard Browser events', () => {
     aborted.abort();
     expect(consumePiWhiteboardEvent(projection, aborted.signal)).toBe(false);
   });
-
-  it('answers a current-Stage visibility query with the active Browser state', async () => {
-    useCanvasStore.setState({ whiteboardOpen: true });
-    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
-    vi.stubGlobal('fetch', fetchMock);
-
-    const controller = new AbortController();
-    // A query only reads the board, so it does not end a speech segment.
-    expect(
-      consumePiWhiteboardEvent(
-        {
-          kind: 'visibility_query',
-          queryId: 'query-1',
-          stageId: 'stage-1',
-        },
-        controller.signal,
-      ),
-    ).toBe(false);
-
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
-    expect(fetchMock).toHaveBeenCalledWith('/api/chat/pi/whiteboard-visibility', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        queryId: 'query-1',
-        stageId: 'stage-1',
-        visibility: 'open',
-      }),
-      signal: controller.signal,
-    });
-  });
 });
 
 describe('classroom chat requests carry no provider data', () => {
@@ -1152,6 +1143,12 @@ describe('runPiSingleRequest fixed notices', () => {
     data: { messageId: 'm1', agentId: 'teacher-1', agentName: 'Teacher' },
   };
 
+  it('says a failed request by its code, and any other failure by the general sentence', () => {
+    expect(chatFailureText(new TypeError('Failed to fetch'), translate)).toBe(
+      'chat.error.teacherNoResponse',
+    );
+  });
+
   it('replaces a server error before any classroom output with the fixed notice', async () => {
     const onEvent = vi.fn();
     const { clearAfterError } = await request(
@@ -1161,6 +1158,54 @@ describe('runPiSingleRequest fixed notices', () => {
     expect(clearAfterError).toHaveBeenCalledWith('session-1', 'chat.error.teacherNoResponse');
     expect(onEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }));
   });
+
+  it.each(['http', 'stream'] as const)(
+    'shows localized provider guidance for a %s refusal before any output',
+    async (transport) => {
+      const reason = 'subscription_sharing_usage_limit_exceeded';
+      const recovery = {
+        errorCode: 'PROVIDER_ACTION_REQUIRED',
+        reason,
+        messageKey: 'settings.chatgptPlan.usageLimit',
+        message: 'Check your plan usage.',
+      } as const;
+      vi.stubGlobal('fetch', async () =>
+        transport === 'http'
+          ? Response.json({ ...recovery, error: recovery.message }, { status: 429 })
+          : new Response(sse([{ type: 'error', data: recovery }])),
+      );
+      const clearAfterError = vi.fn();
+      const onStop = vi.fn();
+      await runPiSingleRequest(
+        'session-1',
+        {
+          messages: [],
+          storeState: {
+            stage: null,
+            scenes: [],
+            currentSceneId: null,
+            mode: 'autonomous',
+            whiteboardOpen: false,
+          },
+          config: { agentIds: ['teacher-1'] },
+        },
+        new AbortController(),
+        'qa',
+        () => ({ onEvent: vi.fn(), onIterationEnd: vi.fn() }),
+        clearAfterError,
+        vi.fn(),
+        vi.fn(),
+        vi.fn(),
+        { current: onStop },
+        (key) =>
+          key === 'settings.chatgptPlan.usageLimit'
+            ? 'Check the usage of your plan.'
+            : translate(key),
+      );
+      expect(clearAfterError).toHaveBeenCalledWith('session-1', 'Check the usage of your plan.');
+      expect(onStop).toHaveBeenCalledWith({ sessionId: 'session-1', source: 'error' });
+    },
+  );
 
   it('keeps the existing error path once classroom output was shown', async () => {
     const onEvent = vi.fn((event: StatelessEvent) => {
@@ -1175,7 +1220,7 @@ describe('runPiSingleRequest fixed notices', () => {
         ],
         { onEvent, onIterationEnd: vi.fn(async () => null) },
       ),
-    ).rejects.toThrow('raw provider failure');
+    ).rejects.toThrow('chat.error.streamInterrupted');
   });
 
   it.each([

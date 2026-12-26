@@ -67,13 +67,15 @@ import {
   collectAudioFiles,
   collectedAudioMediaIndexEntry,
   collectedMediaIndexEntry,
-  collectLegacyAudioForExport,
   collectMediaFiles,
+} from '@/lib/export/classroom-zip-utils';
+import {
+  collectLegacyAudioForExport as collectLegacyAudio,
   mediaPosterArchiveMetadata,
   mediaPosterArchivePath,
   legacyAudioMediaIndexEntry,
-} from '@/lib/export/classroom-zip-utils';
-import { importedAudioContentType, importedMediaKind } from '@/lib/import/use-import-classroom';
+} from '@/lib/export/archive-media-files';
+import { importedAudioContentType, importedMediaKind } from '@/lib/import/classroom-archive';
 import {
   buildTimeline,
   buildTimelineOptions,
@@ -81,6 +83,12 @@ import {
   planAssets,
 } from '@/lib/video-export';
 import { playVideo, slide, speech, stubAssets, stubProbe } from '../video-export/helpers';
+
+const collectLegacyAudioForExport = (scenes: Scene[], audioIdToPath: Map<string, string>) =>
+  collectLegacyAudio(scenes, audioIdToPath, async (url) => {
+    const response: Response = await mocks.fetchMediaUrl(url, 15_000);
+    return response.ok ? response.blob() : null;
+  });
 
 interface MetadataCase {
   name: string;
@@ -151,7 +159,7 @@ function plannedEntry(kind: 'audio' | 'video', meta: AssetMeta): AssetPlanEntry 
 }
 
 function expectImportedMediaMetadata(mimeType: string, kind: 'image' | 'video'): void {
-  // materializeImportedMedia forwards the serialized MIME as pool contentType
+  // storeImportedMedia forwards the serialized MIME as pool contentType
   // and derives mediaType through importedMediaKind.
   expect(mimeType.startsWith(`${kind}/`)).toBe(true);
   expect(importedMediaKind(mimeType)).toBe(kind);
@@ -160,7 +168,7 @@ function expectImportedMediaMetadata(mimeType: string, kind: 'image' | 'video'):
 function expectImportedAudioMetadata(metadata: MediaIndexEntry): void {
   expect(metadata.type).toBe('audio');
   expect(metadata.mimeType?.startsWith('audio/')).toBe(true);
-  expect(importedAudioContentType(metadata, '')).toBe(metadata.mimeType);
+  expect(importedAudioContentType(metadata)).toBe(metadata.mimeType);
   expect(canonicalArchiveMedia('audio', { extension: metadata.format })).toEqual({
     extension: metadata.format,
     mimeType: metadata.mimeType,

@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
   engineContinuePlayback: vi.fn(),
   handleUserInterrupt: vi.fn(),
   ttsCleanup: vi.fn(),
+  prime: vi.fn(),
   endActiveSession: vi.fn(),
   chatAreaProps: undefined as Record<string, unknown> | undefined,
 }));
@@ -354,9 +355,11 @@ vi.mock('@/lib/playback/action-resume', () => ({
   readActionResumeState: () => null,
   saveActionResumePosition: vi.fn(),
 }));
-vi.mock('@/lib/playback/cursor', () => ({
-  loadCursor: vi.fn().mockResolvedValue(null),
-  saveCursor: vi.fn().mockResolvedValue(undefined),
+vi.mock('@/lib/playback/position', () => ({
+  currentPosition: () => null,
+  flushPositions: vi.fn(),
+  loadPosition: vi.fn().mockResolvedValue(null),
+  moveToStep: vi.fn(),
 }));
 vi.mock('@/lib/action/engine', () => ({ ActionEngine: class {} }));
 vi.mock('@/lib/utils/audio-player', () => ({
@@ -370,6 +373,7 @@ vi.mock('@/lib/utils/audio-player', () => ({
 vi.mock('@/lib/hooks/use-discussion-tts', () => ({
   useDiscussionTTS: () => ({
     cleanup: mocks.ttsCleanup,
+    prime: mocks.prime,
     pause: vi.fn(),
     resume: vi.fn(),
     handleSegmentSealed: vi.fn(),
@@ -480,9 +484,54 @@ describe('PlaybackChromeRoot element-reference ownership', () => {
     await renderOwner({ ref: ownerRef });
     act(() => ownerRef.current?.pauseForInteractiveMedia());
     expect(mocks.enginePause).toHaveBeenCalledOnce();
+    expect(mocks.sendFrameMessage).not.toHaveBeenCalled();
     mocks.engineMode = 'paused';
     act(() => ownerRef.current?.pauseForInteractiveMedia());
     expect(mocks.enginePause).toHaveBeenCalledOnce();
+  });
+
+  it('pauses playing narration, not the sound, when the speaker of a slide starts', async () => {
+    mocks.engineMode = 'playing';
+    await renderOwner();
+    const audio = document.createElement('audio');
+    audio.pause = vi.fn();
+    container.querySelector('[data-playback-stage]')!.append(audio);
+    act(() => void audio.dispatchEvent(new Event('play')));
+    expect(mocks.enginePause).toHaveBeenCalledOnce();
+    expect(audio.pause).not.toHaveBeenCalled();
+  });
+
+  it.each(['video', 'audio'] as const)(
+    'pauses manual slide %s and the active frame on classroom pause',
+    async (tag) => {
+      mocks.engineMode = 'playing';
+      await renderOwner();
+      const media = document.createElement(tag);
+      Object.defineProperty(media, 'paused', { value: false });
+      media.pause = vi.fn();
+      container.querySelector('[data-playback-stage]')!.append(media);
+
+      await act(async () => {
+        await (mocks.roundtableProps!.onPlayPause as () => Promise<void>)();
+      });
+
+      expect(mocks.enginePause).toHaveBeenCalledOnce();
+      expect(media.pause).toHaveBeenCalledOnce();
+      expect(mocks.sendFrameMessage).toHaveBeenCalledWith('maic:media:control:v1', {});
+      expect(mocks.hiddenFrameMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it('pauses the sound of a slide when a question is sent before the lecture has started', async () => {
+    mocks.engineMode = 'idle';
+    await renderOwner();
+    const audio = document.createElement('audio');
+    Object.defineProperty(audio, 'paused', { value: false });
+    audio.pause = vi.fn();
+    container.querySelector('[data-playback-stage]')!.append(audio);
+    const send = mocks.roundtableProps!.onMessageSend as (message: string) => void;
+    await act(async () => send('Why?'));
+    expect(audio.pause).toHaveBeenCalledOnce();
   });
 
   it('notifies only the current frame before speech without awaiting a reply', async () => {
@@ -725,6 +774,24 @@ describe('PlaybackChromeRoot element-reference ownership', () => {
       'Page 1 · Shape · No text',
     );
   });
+
+  it.each(['idle', 'playing', 'paused'] as const)(
+    'forwards speech attribution once in %s mode without leaking it into the next text send',
+    async (mode) => {
+      mocks.engineMode = mode;
+      await renderOwner();
+      const speech = { inputSource: 'speech', transcriptionCallIds: ['first', 'second'] };
+      const send = mocks.roundtableProps?.onMessageSend as (
+        text: string,
+        attribution?: typeof speech,
+      ) => Promise<void>;
+      await act(async () => send('Spoken question', speech));
+      expect(mocks.sendMessage).toHaveBeenCalledExactlyOnceWith('Spoken question', speech);
+      expect(mocks.handleUserInterrupt).toHaveBeenCalledTimes(mode === 'idle' ? 0 : 1);
+      click('send');
+      expect(mocks.sendMessage).toHaveBeenLastCalledWith('Explain this', undefined);
+    },
+  );
 
   it.each(['playing', 'paused'] as const)(
     'freezes the draft through the synchronous %s interrupt bridge and sends exactly once',
@@ -996,6 +1063,22 @@ describe('PlaybackChromeRoot element-reference ownership', () => {
 
     expect(stageState.setCurrentSceneId).not.toHaveBeenCalled();
     expect(container.querySelector('[data-testid="owner-pill"]')).not.toBeNull();
+  });
+
+  it('primes on microphone activation and after clearing the previous turn on send', async () => {
+    await renderOwner();
+    mocks.prime.mockClear();
+    const activate = mocks.roundtableProps?.onUserInputActivity as (kind: string) => void;
+    act(() => activate('text_input'));
+    expect(mocks.prime).not.toHaveBeenCalled();
+    act(() => activate('recording_start'));
+    expect(mocks.prime).toHaveBeenCalledOnce();
+    mocks.prime.mockClear();
+    mocks.ttsCleanup.mockClear();
+    click('send');
+    expect(mocks.ttsCleanup).toHaveBeenCalledWith('new_message');
+    expect(mocks.ttsCleanup).toHaveBeenCalledBefore(mocks.prime);
+    expect(mocks.prime).toHaveBeenCalledBefore(mocks.sendMessage);
   });
 
   describe('discussion speech cleanup', () => {

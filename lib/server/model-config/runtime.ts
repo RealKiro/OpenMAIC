@@ -5,16 +5,14 @@
  * variables translated, loaded once per process) and the workspace layer (the
  * request owner's web settings), walked together over the whole slot tree: a
  * workspace model on `llm` covers every chat slot below it that has nothing
- * nearer. What a request still names the old way (model and key headers,
- * deprecated) counts only where that walk finds nothing, or a default
- * translated from the legacy variables (see {@link requestMayChoose}).
+ * nearer.
  */
 import { ModelAuthorizationError } from './model-authorization';
 import { slotForStage, type SlotCapability, type SlotId } from '@/lib/config/model-slots';
 import { PROVIDER_MIGRATION_NOTICE } from '@/lib/config/provider-migration';
 import { createLogger } from '@/lib/logger';
 import type { LlmStage } from '@/lib/server/model-routes';
-import type { OwnerAuthRequest } from '@/lib/server/identity/types';
+import type { OwnerAuthRequest, OwnerPrincipal } from '@/lib/server/identity/types';
 
 import { loadDeploymentLayer, type DeploymentLayer } from './deployment-layer';
 import type { ModelConfigFile } from './openmaic-yml';
@@ -62,33 +60,6 @@ export function setDeploymentConfigForTests(config?: DeploymentLayer): void {
 /** Whether users may add providers, keys and token plans of their own (`allowUserKeys`, default true). */
 export function userKeysAllowed(deployment: ModelConfigLayer | null): boolean {
   return deployment?.config.allowUserKeys !== false;
-}
-
-/**
- * Whether a request may still name its own provider the deprecated way
- * (`x-model`, `x-api-key`, `x-base-url`, the media routes' provider headers and
- * body fields). Not under `allowUserKeys: false`: users then choose only among
- * the providers the deployment declares, so a request's own model, key or
- * endpoint is ignored and only the configuration decides.
- */
-export function requestProvidersAllowed(): boolean {
-  return userKeysAllowed(deploymentConfig().layer);
-}
-
-/**
- * Whether what a request names the old way may answer for a slot that
- * resolved like this: when nothing is assigned and nothing locks it, and on a
- * deployment still configured through the legacy variables, over a default
- * they translate to (DEFAULT_MODEL always ranked below the model a request
- * named). openmaic.yml's defaults, the workspace's own choice and a lock all
- * stand.
- */
-export function requestMayChoose(
-  resolution: SlotResolution,
-  { legacyDefaults = deploymentConfig().legacy }: { legacyDefaults?: boolean } = {},
-): boolean {
-  if (resolution.status === 'unassigned') return !resolution.locked;
-  return legacyDefaults && resolution.source === 'default';
 }
 
 type WorkspaceLayerLoader = (ownerId: string) => Promise<ModelConfigLayer | null>;
@@ -146,6 +117,23 @@ export async function requestWorkspaceId(req: OwnerAuthRequest): Promise<string 
   ]);
   const { pool } = await getServerPersistenceProvider(databaseUrl);
   return (await isOwnerRetired(pool, ownerId)) ? null : ownerId;
+}
+
+/**
+ * {@link requestWorkspaceId} for a principal the Runtime already authenticated.
+ * A retired owner is refused (OwnerRetiredError), as by every Runtime handler.
+ */
+export async function principalWorkspaceId(principal: OwnerPrincipal): Promise<string | null> {
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  if (principal.assurance === 'minted' || !databaseUrl) return null;
+  const [{ getServerPersistenceProvider }, { isOwnerRetired, OwnerRetiredError }] =
+    await Promise.all([
+      import('@/lib/persistence/server-provider'),
+      import('@/lib/persistence/owner-merges'),
+    ]);
+  const { pool } = await getServerPersistenceProvider(databaseUrl);
+  if (await isOwnerRetired(pool, principal.ownerId)) throw new OwnerRetiredError(principal.ownerId);
+  return principal.ownerId;
 }
 
 /**

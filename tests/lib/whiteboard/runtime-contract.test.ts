@@ -2,6 +2,7 @@ import type { PPTElement, RuntimeRecord, Whiteboard } from '@openmaic/dsl';
 import { describe, expect, it } from 'vitest';
 
 import {
+  applyWhiteboardRuntimeOperation,
   foldWhiteboardRuntimeRecords,
   foldWhiteboardRuntimeRecordsWithHistory,
 } from '@/lib/whiteboard/runtime/fold';
@@ -548,6 +549,72 @@ describe('whiteboard RuntimeStore payload contract', () => {
     });
   });
 
+  describe('value rules: new writes versus stored records', () => {
+    const line = (width: number, start: number[] = [0, 0]): PPTElement =>
+      ({
+        id: 'line-1',
+        type: 'line',
+        left: 0,
+        top: 0,
+        width,
+        start,
+        end: [100, 0],
+        style: 'solid',
+        color: '#333333',
+        points: ['', ''],
+      }) as never;
+    const fadedText = (): PPTElement => ({ ...textElement('text-faded'), opacity: 1.5 }) as never;
+
+    it('applies the schema value rules to new writes', () => {
+      expect(validateWhiteboardRuntimePayload(elementPayload('element-add:line', line(2)))).toEqual(
+        { valid: true },
+      );
+      expect(
+        validateWhiteboardRuntimePayload(elementPayload('element-add:line', line(0))).valid,
+      ).toBe(false);
+      expect(
+        validateWhiteboardRuntimePayload(elementPayload('element-add:faded', fadedText())).valid,
+      ).toBe(false);
+    });
+
+    it('replays stored records written before the value rules', async () => {
+      const result = await foldWhiteboardRuntimeRecords('session-1', [
+        record(0),
+        record(1, elementPayload('element-add:line', line(0))),
+        record(2, elementPayload('element-add:faded', fadedText())),
+      ]);
+      expect(result.lastSeq).toBe(2);
+      expect(result.whiteboard?.elements.map((element) => element.id)).toEqual(
+        expect.arrayContaining(['line-1', 'text-faded']),
+      );
+    });
+
+    it('imports legacy boards under the stored rules', () => {
+      expect(
+        normalizeAndValidateLegacyWhiteboard(board({ elements: [line(0), fadedText()] })).elements,
+      ).toHaveLength(2);
+      const imported = payload();
+      imported.operation.whiteboard = board({ elements: [line(0)] });
+      expect(validateWhiteboardRuntimePayload(imported)).toEqual({ valid: true });
+    });
+
+    it('still checks structure and fixed-length tuples for stored records', async () => {
+      expect(
+        validateWhiteboardRuntimePayload(elementPayload('element-add:line', line(0, [0])), 'stored')
+          .valid,
+      ).toBe(false);
+      expect(() =>
+        normalizeAndValidateLegacyWhiteboard(board({ elements: [line(2, [0])] })),
+      ).toThrow();
+      await expect(
+        foldWhiteboardRuntimeRecords('session-1', [
+          record(0),
+          record(1, elementPayload('element-add:line', line(0, [0]))),
+        ]),
+      ).rejects.toThrow();
+    });
+  });
+
   it('rejects non-JSON containers, sparse arrays, cycles, undefined, and unsafe strings', () => {
     const dateValue = payload();
     dateValue.operation.whiteboard.background = new Date() as never;
@@ -603,6 +670,33 @@ describe('whiteboard RuntimeStore payload contract', () => {
 });
 
 describe('whiteboard RuntimeStore fold', () => {
+  it('shares frozen elements across replay frames but gives each append a new array', async () => {
+    const frames: Whiteboard[] = [];
+    await foldWhiteboardRuntimeRecordsWithHistory(
+      'session-1',
+      [record(0, elementPayload('add:code', codeElement())), record(1, elementPayload())],
+      (_seq, _operation, frame) => frames.push(frame),
+    );
+    const [before, after] = frames;
+    expect(before.elements).toHaveLength(1);
+    expect(after.elements).not.toBe(before.elements);
+    expect(after.elements[0]).toBe(before.elements[0]);
+    expect(Object.isFrozen(after)).toBe(true);
+    expect(Object.isFrozen(after.elements)).toBe(true);
+    expect(after.elements.every(Object.isFrozen)).toBe(true);
+  });
+
+  it('detaches nested data when applying an operation to a shallow-frozen caller board', async () => {
+    const lines = [{ id: 'L1', content: 'original' }];
+    const current = Object.freeze(board({ elements: [codeElement('code-1', lines)] }));
+    Object.freeze(current.elements);
+    Object.freeze(current.elements[0]);
+    const { operation } = elementPayload();
+    const next = await applyWhiteboardRuntimeOperation('session-1', current, operation);
+    lines[0].content = 'changed';
+    expect(next.elements[0]).toMatchObject({ lines: [{ content: 'original' }] });
+  });
+
   it('captures immutable pre-clear pages without changing replay or duplicate semantics', async () => {
     const clear = operationPayload('clear:one', { kind: 'elements_cleared' });
     const records = [
@@ -882,4 +976,19 @@ describe('whiteboard RuntimeStore fold', () => {
       );
     }
   });
+});
+
+it('keeps slide sizing extensions out of V1 writes and replays', async () => {
+  expect(validateWhiteboardRuntimePayload(elementPayload('id')).valid).toBe(true);
+  for (const extension of [
+    { autoHeight: true },
+    { textOverflow: { key: 'v1:' + '0'.repeat(64), left: 0, top: 0, right: 0, bottom: 0 } },
+  ]) {
+    const event = elementPayload('id', Object.assign(textElement(), extension));
+    expect(validateWhiteboardRuntimePayload(event, 'stored').valid).toBe(false);
+    await expect(
+      foldWhiteboardRuntimeRecords('session-1', [record(0), record(1, event)]),
+    ).rejects.toThrow();
+    expect(validateWhiteboardRuntimePayload(event).valid).toBe(false);
+  }
 });

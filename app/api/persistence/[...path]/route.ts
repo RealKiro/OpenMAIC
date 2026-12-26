@@ -19,6 +19,9 @@ import {
   parseDocumentAction,
   type DocumentAccess,
 } from '@/lib/persistence/document-access';
+import { hostAllowsCourseRead } from '@/lib/server/persistence-hooks/course-read';
+import { LEGACY_IMPORT_HEADER } from '@/lib/persistence/legacy-import-bindings';
+import { runtimeForPersistenceHttp } from '@/lib/persistence/native-chat-log';
 import { createOwnerBoundDocumentStore } from '@/lib/persistence/owner-bound-document-store';
 import { assetPrincipalForOwner, createOwnerAssetStore } from '@/lib/persistence/owner-assets';
 import {
@@ -33,7 +36,6 @@ import {
   ownerRetiredResponse,
   retiredCredentialCookies,
 } from '@/lib/persistence/owner-merges';
-import { guardedServerRuntimeStore } from '@/lib/persistence/runtime-tombstone-guard';
 import {
   getServerPersistenceProvider,
   type PersistencePoolFactory,
@@ -215,6 +217,13 @@ async function handleLearnerMerge(
   return withHeaders(Response.json({ moved }, { status: 200 }), responseHeaders);
 }
 
+/**
+ * The largest media file a browser may store: what a PowerPoint of the default
+ * upload size can hold, so that the exported course can be imported again. A
+ * write is held in memory whole, several times over, so this is no larger.
+ */
+const MAX_ASSET_BYTES = 50 * 1024 * 1024;
+
 /** Methods that only read; every other method may write under the owner. */
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
@@ -266,7 +275,10 @@ async function createPersistenceHandler(
     configuredAssetByteEgress(process.env.ASSET_BYTE_EGRESS),
   );
   const guardedRuntimeStore = mergeThroughClaim(
-    guardedServerRuntimeStore(runtimeStore, pool),
+    // The header is only there once `withRequestOwner` has checked its binding.
+    runtimeForPersistenceHttp(runtimeStore, pool, {
+      importing: request.headers.has(LEGACY_IMPORT_HEADER),
+    }),
     principal,
   );
   return createStorageHttpHandler(guardedRuntimeStore, documentStore, {
@@ -319,10 +331,14 @@ async function createPersistenceHandler(
     payloadValidators: APP_RUNTIME_PAYLOAD_VALIDATORS,
     assetStore: createOwnerAssetStore(assetStore, {
       ownerId,
+      reader: principal,
       queryable: pool,
       transactions: { withTransaction, storeIn: assetStoreIn },
     }),
     ...(byteEgress === undefined ? {} : { byteEgress }),
+    maxAssetBytes: MAX_ASSET_BYTES,
+    // With room for the metadata and the multipart framing.
+    maxRequestBytes: MAX_ASSET_BYTES + 1024 * 1024,
   });
 }
 
@@ -541,16 +557,27 @@ async function handlePersistenceRequestInner(
       if (path === '/documents' || path.startsWith('/documents/')) {
         const { pool } = await getServerPersistenceProvider(connectionString, deps.poolFactory);
         const queryable = pool;
+        let courseOwnerId: string | undefined;
         access = await decideDocumentAccess(
           action,
           ownerId,
-          (stageId) => readStageMeta(queryable, stageId),
+          async (stageId) => {
+            const meta = await readStageMeta(queryable, stageId);
+            courseOwnerId = meta?.ownerId;
+            return meta;
+          },
           (stageId) =>
             pool
               .query('SELECT 1 FROM document_stages WHERE id = $1', [stageId])
               .then((result) => result.rows.length > 0),
           (stageId) => readStageMeta(queryable, stageId),
         );
+        // The store refuses too, but a page it does not find answers otherwise
+        // than a course that does not exist.
+        if (access === 'allow' && action.kind === 'read' && courseOwnerId !== undefined) {
+          const course = { courseId: action.stageId, ownerId: courseOwnerId };
+          if (!(await hostAllowsCourseRead(principal, course))) access = 'not-found';
+        }
       }
 
       const admission: AssetAdmission = {};

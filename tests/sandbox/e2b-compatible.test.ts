@@ -26,6 +26,10 @@ vi.mock('e2b', () => ({
   FileNotFoundError: class extends Error {},
   SandboxNotFoundError: class extends Error {},
 }));
+import {
+  configureProjectModelProvider,
+  resetProjectModelProviderForTests,
+} from '@/lib/server/project-model';
 import { sandboxConfig } from '@/lib/server/sandbox/config';
 import { E2BCompatibleSandboxProvider } from '@/lib/server/sandbox/providers/e2b-compatible';
 import { WORKSPACE_EXCLUDES } from '@/lib/server/sandbox/workspace-archive';
@@ -416,6 +420,119 @@ it.each([
   await expect(provider.destroy('test-resource', 'operation-1')).rejects.toThrow();
   expect(sdk.kill).not.toHaveBeenCalled();
   expect(provider.capabilities).toEqual({ pause: false, desktopStream: false });
+});
+
+it('selects a restricted model template only for opted-in learning sandboxes', async () => {
+  const provider = new E2BCompatibleSandboxProvider(sandboxConfig(), { model: true });
+  vi.stubEnv('OPENMAIC_PROJECT_MODEL_TEMPLATE', undefined);
+  await expect(provider.create('op', 'code')).rejects.toThrow(/template/);
+  expect(sdk.create).not.toHaveBeenCalled();
+  vi.stubEnv('OPENMAIC_PROJECT_MODEL_TEMPLATE', 'code-with-proxy');
+  sdk.create.mockResolvedValue({ sandboxId: 'resource' });
+  await provider.create('op', 'code');
+  expect(sdk.create).toHaveBeenCalledWith(
+    'code-with-proxy',
+    expect.objectContaining({ allowInternetAccess: false, network: { allowPublicTraffic: false } }),
+  );
+  expect(sdk.create.mock.calls[0]![1]).not.toHaveProperty('envs');
+  await new E2BCompatibleSandboxProvider(sandboxConfig(), { offline: true }).create(
+    'verify',
+    'code',
+  );
+  expect(sdk.create.mock.calls[1]![0]).toBe('code-template');
+});
+
+it('uses the regular image and checks the exact host on every model connection', async () => {
+  resetProjectModelProviderForTests();
+  const hostname = 'models.example.org';
+  const envs = { OPENAI_API_KEY: 'fake-token' };
+  const issue = vi.fn(),
+    verify = vi.fn();
+  configureProjectModelProvider({ baseUrl: () => `https://${hostname}/api/v1`, issue, verify });
+  try {
+    vi.stubEnv('OPENMAIC_PROJECT_MODEL_TEMPLATE', 'code-with-proxy');
+    const provider = new E2BCompatibleSandboxProvider(sandboxConfig(), { model: true });
+    sdk.create.mockResolvedValue({ sandboxId: 'resource' });
+    const result = await provider.create('op', 'code', { hostname, envs });
+    expect(result).toEqual({ id: 'resource', state: 'running' });
+    expect(sdk.create).toHaveBeenCalledWith(
+      'code-template',
+      expect.objectContaining({
+        allowInternetAccess: false,
+        network: { allowPublicTraffic: false, allowOut: [hostname] },
+        envs,
+      }),
+    );
+    const info = {
+      sandboxId: 'resource',
+      state: 'running',
+      endAt: new Date(Date.now() + 300000),
+      metadata: { openmaic_connection: 'test-installation', openmaic_operation: 'op' },
+    };
+    const reconnect = new E2BCompatibleSandboxProvider(sandboxConfig(), { model: true });
+    for (const allowOut of [
+      [],
+      ['other.example.org'],
+      [hostname, 'other.example.org'],
+      [hostname],
+    ]) {
+      sdk.getInfo.mockResolvedValue({
+        ...info,
+        allowInternetAccess: allowOut[0] === hostname && allowOut.length === 1,
+        network: { allowPublicTraffic: false, allowOut },
+      });
+      await expect(reconnect.initializeWorkspace('resource', 'op')).rejects.toThrow('isolation');
+    }
+    expect(sdk.connect).not.toHaveBeenCalled();
+    sdk.getInfo.mockResolvedValue({
+      ...info,
+      network: { allowPublicTraffic: false, allowOut: [hostname], denyOut: ['0.0.0.0/0'] },
+    });
+    sdk.connect.mockResolvedValue({ files: { makeDir: vi.fn() } });
+    await reconnect.initializeWorkspace('resource', 'op');
+    const offline = new E2BCompatibleSandboxProvider(sandboxConfig(), { offline: true });
+    await offline.create('op', 'code');
+    expect(sdk.create.mock.calls[1]![1].network).toEqual({ allowPublicTraffic: false });
+    await expect(offline.initializeWorkspace('resource', 'op')).rejects.toThrow('isolation');
+    expect(sdk.connect).toHaveBeenCalledOnce();
+    expect(issue).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+  } finally {
+    resetProjectModelProviderForTests();
+  }
+});
+
+it('refuses access to a verification sandbox until both network boundaries are confirmed', async () => {
+  const provider = new E2BCompatibleSandboxProvider(sandboxConfig(), { offline: true });
+  sdk.create.mockResolvedValue({ sandboxId: 'resource' });
+  await provider.create('op', 'code');
+  expect(sdk.create).toHaveBeenCalledWith(
+    'code-template',
+    expect.objectContaining({
+      allowInternetAccess: false,
+      network: { allowPublicTraffic: false },
+    }),
+  );
+  const info = {
+    sandboxId: 'resource',
+    state: 'running',
+    endAt: new Date(Date.now() + 300000),
+    network: { allowPublicTraffic: false },
+    metadata: { openmaic_connection: 'test-installation', openmaic_operation: 'op' },
+  };
+  sdk.getInfo.mockResolvedValue(info);
+  await expect(provider.initializeWorkspace('resource', 'op')).rejects.toThrow('Offline');
+  sdk.getInfo.mockResolvedValue({
+    ...info,
+    allowInternetAccess: false,
+    network: { ...info.network, allowOut: ['example.org'] },
+  });
+  await expect(provider.initializeWorkspace('resource', 'op')).rejects.toThrow('Offline');
+  expect(sdk.connect).not.toHaveBeenCalled();
+  sdk.getInfo.mockResolvedValue({ ...info, allowInternetAccess: false });
+  sdk.connect.mockResolvedValue({ files: { makeDir: vi.fn() } });
+  await provider.initializeWorkspace('resource', 'op');
+  expect(sdk.connect).toHaveBeenCalledOnce();
 });
 
 it('initializes the workspace idempotently through the owned private connection', async () => {

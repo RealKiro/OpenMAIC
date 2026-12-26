@@ -1,9 +1,10 @@
 'use client';
 
-import { memo, useMemo, type ReactNode } from 'react';
+import { memo, useMemo, type MouseEvent, type ReactNode } from 'react';
 import {
   ElementTypes,
   type PPTElement,
+  type PPTElementLink,
   type PPTImageElement,
   type PPTAudioElement,
   type PPTShapeElement,
@@ -45,10 +46,17 @@ export interface SlideElementProps {
   renderTable?: (element: PPTTableElement, defaultContent: ReactNode) => ReactNode;
   videoInteractive?: boolean;
   onElementClick?: (element: PPTElement, event: React.MouseEvent) => void;
+  /** Makes the link of the element, and those within its text, work. */
+  onLinkClick?: (link: PPTElementLink) => void;
   /** Prefix used for the root div id — must match SpotlightOverlay's `elementIdPrefix`. */
   idPrefix?: string;
   /** Compositor-only offset used by the editing surface during a move gesture. */
   dragOffset?: { x: number; y: number };
+  /**
+   * Let the viewer select and copy the element's text with the pointer. The
+   * element takes pointer input, and a code block stops drag-scrolling.
+   */
+  selectable?: boolean;
 }
 
 type SlideElementContentProps = Pick<
@@ -61,6 +69,7 @@ type SlideElementContentProps = Pick<
   | 'renderShapeLabel'
   | 'renderTable'
   | 'videoInteractive'
+  | 'selectable'
 >;
 
 const SlideElementContent = memo(function SlideElementContent({
@@ -72,6 +81,7 @@ const SlideElementContent = memo(function SlideElementContent({
   renderShapeLabel,
   renderTable,
   videoInteractive,
+  selectable,
 }: SlideElementContentProps) {
   const Component = useMemo(() => {
     switch (elementInfo.type) {
@@ -136,11 +146,20 @@ const SlideElementContent = memo(function SlideElementContent({
         <BaseAudioElement elementInfo={elementInfo as PPTAudioElement} />
       )}
       {Component === 'code' && elementInfo.type === 'code' && (
-        <BaseCodeElement elementInfo={elementInfo} animate={animate} />
+        <BaseCodeElement elementInfo={elementInfo} animate={animate} selectable={selectable} />
       )}
     </>
   );
 });
+
+/** The link a click within an element is on: one in its text first, then the element's own. */
+function clickedLink(element: PPTElement, target: EventTarget): PPTElementLink | undefined {
+  const href = (target as Element).closest('a[href]')?.getAttribute('href');
+  if (!href) return element.link;
+  return href.startsWith('#slide-')
+    ? { type: 'slide', target: href.slice('#slide-'.length) }
+    : { type: 'web', target: href };
+}
 
 export const SlideElement = memo(function SlideElement({
   elementInfo,
@@ -154,11 +173,23 @@ export const SlideElement = memo(function SlideElement({
   renderTable,
   videoInteractive,
   onElementClick,
+  onLinkClick,
   idPrefix = 'slide-element-',
   dragOffset,
+  selectable,
 }: SlideElementProps) {
   const fontColor = theme?.fontColor ?? DEFAULT_THEME.fontColor;
   const fontName = theme?.fontName ?? DEFAULT_THEME.fontName;
+  const linked = !!onLinkClick && !!elementInfo.link;
+
+  const handleClick = (event: MouseEvent) => {
+    onElementClick?.(elementInfo, event);
+    const link = onLinkClick && clickedLink(elementInfo, event.target);
+    if (!link) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onLinkClick(link);
+  };
 
   return (
     <div
@@ -172,12 +203,24 @@ export const SlideElement = memo(function SlideElement({
         fontFamily: fontName,
         pointerEvents: 'none',
       }}
-      onClick={onElementClick ? (e) => onElementClick(elementInfo, e) : undefined}
+      data-links={onLinkClick ? '' : undefined}
+      onClick={onElementClick || onLinkClick ? handleClick : undefined}
     >
       <div
         className="slide-element-hit-target"
+        role={linked ? 'link' : undefined}
+        tabIndex={linked ? 0 : undefined}
+        onKeyDown={
+          linked
+            ? (e) => {
+                if (e.key === 'Enter' && e.target === e.currentTarget)
+                  onLinkClick(elementInfo.link!);
+              }
+            : undefined
+        }
         style={{
-          pointerEvents: onElementClick ? 'auto' : undefined,
+          pointerEvents: onElementClick || linked || selectable ? 'auto' : undefined,
+          cursor: linked ? 'pointer' : undefined,
           transform: dragOffset
             ? `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)`
             : undefined,
@@ -193,6 +236,7 @@ export const SlideElement = memo(function SlideElement({
           renderShapeLabel={renderShapeLabel}
           renderTable={renderTable}
           videoInteractive={videoInteractive}
+          selectable={selectable}
         />
       </div>
     </div>

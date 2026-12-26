@@ -3,17 +3,18 @@
  *
  * The "auto voice" timbre-stability pattern — synthesize a voice-design once,
  * register it, then reference it by id — is not VoxCPM-specific. Any TTS
- * backend that can register/clone a voice (VoxCPM/vLLM-Omni today; ElevenLabs,
- * MiniMax, Doubao, … later) plugs in by implementing `VoiceRegistrationAdapter`
+ * backend that can register/clone a voice plugs in by implementing `VoiceRegistrationAdapter`
  * and registering it below. Server routes and the client orchestrator dispatch
  * by `providerId` and never name a concrete provider.
  */
 
 import type { VoiceDesign } from '@/lib/audio/voice-design';
 import type { AccountVoice } from '@/lib/audio/types';
+import { elevenlabsVoiceRegistrationAdapter } from '@/lib/audio/elevenlabs-voice-registration';
 import { minimaxVoiceRegistrationAdapter } from '@/lib/audio/minimax-voice-registration';
 import { qwenVoiceCloneRegistrationAdapter } from '@/lib/audio/qwen-voice-clone-registration';
 import { voxcpmVoiceRegistrationAdapter } from '@/lib/audio/voxcpm-registration';
+import { runServiceCall } from '@/lib/server/service-calls/scope';
 
 /** Resolved backend connection for a registration call (server-injected for managed providers). */
 export interface VoiceRegistrationConfig {
@@ -90,11 +91,32 @@ export interface VoiceRegistrationAdapter {
   ): Promise<{ referenceAudioBase64: string; mimeType: string }>;
 }
 
+/** An adapter whose requests to its provider are service calls (`lib/server/service-calls`). */
+function serviceAdapter(adapter: VoiceRegistrationAdapter): VoiceRegistrationAdapter {
+  const call = <T>(purpose: string, work: () => Promise<T>) =>
+    runServiceCall({ kind: 'tts', purpose }, work);
+  const { listVoices, deleteVoice } = adapter;
+  return {
+    ...adapter,
+    voiceExists: (...args) => call('voice-lookup', () => adapter.voiceExists(...args)),
+    registerVoice: (...args) => call('voice-clone', () => adapter.registerVoice(...args)),
+    bootstrapReferenceClip: (...args) =>
+      call('voice-design', () => adapter.bootstrapReferenceClip(...args)),
+    ...(listVoices && {
+      listVoices: (...args) => call('voice-lookup', () => listVoices.apply(adapter, args)),
+    }),
+    ...(deleteVoice && {
+      deleteVoice: (...args) => call('voice-delete', () => deleteVoice.apply(adapter, args)),
+    }),
+  };
+}
+
 /** providerId → adapter. The only seam to touch when adding a provider. */
 const VOICE_REGISTRATION_ADAPTERS: Record<string, VoiceRegistrationAdapter> = {
-  'minimax-tts': minimaxVoiceRegistrationAdapter,
-  'qwen-tts': qwenVoiceCloneRegistrationAdapter,
-  'voxcpm-tts': voxcpmVoiceRegistrationAdapter,
+  'elevenlabs-tts': serviceAdapter(elevenlabsVoiceRegistrationAdapter),
+  'minimax-tts': serviceAdapter(minimaxVoiceRegistrationAdapter),
+  'qwen-tts': serviceAdapter(qwenVoiceCloneRegistrationAdapter),
+  'voxcpm-tts': serviceAdapter(voxcpmVoiceRegistrationAdapter),
 };
 
 export function getVoiceRegistrationAdapter(

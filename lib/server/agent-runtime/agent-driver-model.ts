@@ -2,6 +2,7 @@ import type { Api, Model } from '@earendil-works/pi-ai';
 import { getModelInfo } from '@/lib/ai/providers';
 import type { ProviderId } from '@/lib/types/provider';
 
+import { serverLanguageModelAdapter } from '@/lib/server/model-config/server-adapters';
 import { slotLanguageModel } from '@/lib/server/model-config/llm';
 import {
   lookupSlot,
@@ -9,6 +10,7 @@ import {
   SlotUnassignedError,
 } from '@/lib/server/model-config/runtime';
 import type { ResolvedModel } from '@/lib/server/resolve-model';
+import type { SlotResolvedModel } from '@/lib/server/model-config/llm';
 import { ContextBudgetError } from '@/lib/agent/runtime/context-budget-error';
 
 export const AGENT_DRIVER_STAGE = 'maic-agent-driver' as const;
@@ -61,7 +63,7 @@ export function buildPiDriverModel(
  * refused. The transport dialect defaults to openai-completions.
  */
 export async function resolveAgentDriverModel(workspaceId: string | null = null): Promise<{
-  connection: ResolvedModel;
+  connection: SlotResolvedModel;
   piModel: Model<Api>;
   /** Catalog limit clamped to the context window; undefined omits max_tokens on the wire. */
   wireMaxOutputTokens?: number;
@@ -118,9 +120,11 @@ export async function resolveAgentDriverModel(workspaceId: string | null = null)
   piModel.maxTokens = reservedOutputTokens;
   const capacity = (value: number | undefined) =>
     value !== undefined && Number.isFinite(value) && value >= 1 ? Math.floor(value) : undefined;
-  const fallback = resolution.fallbackRequirements?.some((check) => check.status === 'unmet')
-    ? undefined
-    : resolution.fallback;
+  const fallback =
+    serverLanguageModelAdapter(resolution.registryId) ||
+    resolution.fallbackRequirements?.some((check) => check.status === 'unmet')
+      ? undefined
+      : resolution.fallback;
   const fallbackInfo =
     fallback?.catalogue !== false && fallback?.modelId
       ? getModelInfo(fallback.registryId as ProviderId, fallback.modelId)

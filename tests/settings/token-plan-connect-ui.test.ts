@@ -34,6 +34,7 @@ import type {
   ModelSettingsChange,
   ModelSettingsView,
 } from '@/lib/model-settings/client';
+import { settingsSections } from '@/lib/model-settings/shape';
 import type { ModelConfigFile } from '@/lib/server/model-config/openmaic-yml';
 import type { ModelConfigLayer } from '@/lib/server/model-config/resolve-slot';
 import { setDeploymentConfigForTests } from '@/lib/server/model-config/runtime';
@@ -101,6 +102,15 @@ function mountPanel(initial: ModelConfigFile | null, regionSlot?: HTMLElement) {
   return { changes, config: () => config };
 }
 
+const mountView = (view: ModelSettingsView) => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  roots.push(root);
+  const apply = vi.fn(async (): Promise<ApplyResult> => ({ ok: true, view }));
+  act(() => root.render(createElement(TokenPlanSettings, { view, apply })));
+};
+
 async function flush() {
   for (let i = 0; i < 6; i++) {
     await act(async () => {
@@ -149,7 +159,7 @@ describe('Token Plan → connecting applies the plan’s recommended configurati
           'course.content.interactive': 'tokendance:cogevol-interactive-0828',
           agent: 'tokendance:deepseek-v4.1-flash',
           tts: 'tokendance:minimax-speech-2.8-turbo',
-          image: 'tokendance:seedream-5.0-lite',
+          image: 'tokendance:seedream-5.0-flash',
           video: 'tokendance:minimax-h3',
           webSearch: 'tokendance',
         },
@@ -203,7 +213,7 @@ describe('Token Plan → connecting applies the plan’s recommended configurati
     expect(set).not.toHaveProperty('course.content.slide');
     expect(set).toMatchObject({
       'course.content.interactive': 'tokendance:cogevol-interactive-0828',
-      image: 'tokendance:seedream-5.0-lite',
+      image: 'tokendance:seedream-5.0-flash',
     });
     expect(panel.config()?.slots).toMatchObject({
       llm: 'ds:deepseek-v4-pro',
@@ -304,11 +314,13 @@ describe('Token Plan → mainland and international sides', () => {
   it('opens on the international side outside the Simplified Chinese interface', () => {
     i18n.locale = 'en-US';
     mountPanel(null);
-    expect(planNames()).toEqual(['MiniMax', 'Kimi', 'DeepSeek']);
+    expect(planNames()).toEqual(['MiniMax', 'Xiaomi MiMo', 'Kimi', 'DeepSeek']);
     expect(byText('settings.providerLinks.international').getAttribute('aria-pressed')).toBe(
       'true',
     );
     expect(document.body.textContent).toContain('settings.tokenPlan.region');
+    expect(document.body.textContent).not.toContain('settings.tokenPlan.priorityOrder');
+    expect(document.body.textContent).not.toContain('settings.tokenPlan.priorityNote');
     expect(document.body.textContent).toContain('settings.tokenPlan.regionHintInternational');
     expect(
       document.body
@@ -319,15 +331,62 @@ describe('Token Plan → mainland and international sides', () => {
 
   it('opens on the mainland side in Simplified Chinese and switches sides', () => {
     mountPanel(null);
-    expect(planNames()).toEqual(['TokenDance', 'MiniMax', 'Seed', 'Kimi', 'DeepSeek']);
+    expect(planNames()).toEqual([
+      'Olive',
+      'TokenDance',
+      'MiniMax',
+      'Seed',
+      'Xiaomi MiMo',
+      'Kimi',
+      'DeepSeek',
+    ]);
     expect(document.body.textContent).toContain('settings.tokenPlan.regionHintDomestic');
     act(() => byText('settings.providerLinks.international').click());
-    expect(planNames()).toEqual(['MiniMax', 'Kimi', 'DeepSeek']);
+    expect(planNames()).toEqual(['MiniMax', 'Xiaomi MiMo', 'Kimi', 'DeepSeek']);
     expect(document.body.textContent).toContain('settings.tokenPlan.regionHintInternational');
     expect(document.body.textContent).not.toContain('settings.tokenPlan.regionHintDomestic');
     expect(
       document.body.querySelector('[role="tab"][aria-selected="true"]')?.textContent,
     ).toContain('MiniMax');
+  });
+
+  it('keeps only the personal account in navigation after the deployment locks every slot', async () => {
+    const config = await applyModelSettingsChange(null, {
+      kind: 'provider',
+      id: 'my-minimax',
+      preset: 'minimax',
+      apiKey: 'sk-cp-previous',
+    });
+    deployment({
+      allowUserKeys: true,
+      lock: 'all',
+      providers: { personal: { preset: 'chatgpt-plan', models: ['listed'] } },
+    });
+    const view = viewOf(config);
+    view.providers.find(({ id }) => id === 'personal')!.accountModelsUrl =
+      '/api/chatgpt-plan/models';
+    expect(settingsSections(view)).toMatchObject({
+      shape: 'admin',
+      tokenPlan: true,
+      modelServices: [],
+    });
+    vi.stubGlobal('fetch', async () =>
+      Response.json({
+        success: true,
+        status: { available: true, state: 'disconnected', noticeAcknowledged: true },
+      }),
+    );
+    try {
+      mountView(view);
+      await flush();
+      expect(planNames()).toEqual(['ChatGPT plan']);
+      expect(document.body.textContent).toContain('settings.chatgptPlan.signIn');
+      act(() => byText('settings.providerLinks.domestic').click());
+      expect(planNames()).toEqual([]);
+      expect(document.body.textContent).not.toContain('settings.tokenPlan.updateKey');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('puts the region switch where the dialog header hosts it', () => {
@@ -339,7 +398,7 @@ describe('Token Plan → mainland and international sides', () => {
     );
     expect(international).toBeDefined();
     act(() => international!.click());
-    expect(planNames()).toEqual(['MiniMax', 'Kimi', 'DeepSeek']);
+    expect(planNames()).toEqual(['MiniMax', 'Xiaomi MiMo', 'Kimi', 'DeepSeek']);
   });
 
   it('connects the international Kimi plan as its own provider', async () => {
@@ -360,7 +419,7 @@ it("asks the plan's quota again after a new key is saved for it", async () => {
   i18n.locale = 'en-US';
   const fetchMock = vi.fn(
     async (_url: RequestInfo | URL) =>
-      new Response(JSON.stringify({ quota: { status: 'unavailable' } }), { status: 200 }),
+      new Response(JSON.stringify({ status: 'unavailable' }), { status: 200 }),
   );
   vi.stubGlobal('fetch', fetchMock);
   try {
@@ -379,8 +438,7 @@ it("asks the plan's quota again after a new key is saved for it", async () => {
     mountPanel(connected);
     await flush();
     const quotaCalls = (id: string) =>
-      fetchMock.mock.calls.filter(([url]) => String(url).endsWith(`plan-status?provider=${id}`))
-        .length;
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith(`/providers/${id}/quota`)).length;
     const before = quotaCalls('minimax-intl');
     const kimiBefore = quotaCalls('kimi-intl');
     expect(kimiBefore).toBeGreaterThan(0);
@@ -408,14 +466,6 @@ it("asks the plan's quota again after a new key is saved for it", async () => {
 });
 
 describe('the plan page tells a tier without a capability from one switched off', () => {
-  const mountView = (view: ModelSettingsView) => {
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    const root = createRoot(host);
-    roots.push(root);
-    const apply = vi.fn(async (): Promise<ApplyResult> => ({ ok: true, view }));
-    act(() => root.render(createElement(TokenPlanSettings, { view, apply })));
-  };
   const videoCard = () => byText('settings.tokenPlan.capVideoShort', 'li');
   const minimaxRow = () => byText('MiniMax', '[role="tab"]');
 
@@ -423,7 +473,7 @@ describe('the plan page tells a tier without a capability from one switched off'
     i18n.locale = 'en-US';
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => new Response(JSON.stringify({ quota: { status: 'unavailable' } }))),
+      vi.fn(async () => new Response(JSON.stringify({ status: 'unavailable' }))),
     );
   });
   afterEach(() => vi.unstubAllGlobals());
@@ -514,17 +564,15 @@ describe('the plan page tells a tier without a capability from one switched off'
         String(url).includes('minimax-intl')
           ? new Response(
               JSON.stringify({
-                quota: {
-                  status: 'available',
-                  balances: [],
-                  windows: [
-                    { period: 'hours', hours: 5, remainingPercent: 91 },
-                    { period: 'week', remainingPercent: 97 },
-                  ],
-                },
+                status: 'available',
+                balances: [],
+                windows: [
+                  { period: 'hours', hours: 5, remainingPercent: 91 },
+                  { period: 'week', remainingPercent: 97 },
+                ],
               }),
             )
-          : new Response(JSON.stringify({ quota: { status: 'unavailable' } })),
+          : new Response(JSON.stringify({ status: 'unavailable' })),
       ),
     );
     let config = await applyModelSettingsChange(null, {
@@ -541,6 +589,8 @@ describe('the plan page tells a tier without a capability from one switched off'
     });
     mountView(viewOf(config));
     await flush();
+    expect(document.body.textContent).toContain('settings.tokenPlan.priorityOrder');
+    expect(document.body.textContent).toContain('settings.tokenPlan.priorityNote');
     expect(minimaxRow().textContent).toContain('settings.tokenPlan.quotaRemaining|91');
     expect(byText('Kimi', '[role="tab"]').textContent).toContain('settings.tokenPlan.quotaNa');
     // The selected plan's card shows each window; a plan with windows is not pay-as-you-go.
@@ -556,14 +606,12 @@ describe('the plan page tells a tier without a capability from one switched off'
         async () =>
           new Response(
             JSON.stringify({
-              quota: {
-                status: 'available',
-                balances: [],
-                windows: [
-                  { period: 'hours', hours: 5, remainingPercent: 0.4 },
-                  { period: 'month', remainingPercent: 0 },
-                ],
-              },
+              status: 'available',
+              balances: [],
+              windows: [
+                { period: 'hours', hours: 5, remainingPercent: 0.4 },
+                { period: 'month', remainingPercent: 0 },
+              ],
             }),
           ),
       ),
@@ -592,14 +640,12 @@ describe('the plan page tells a tier without a capability from one switched off'
         async () =>
           new Response(
             JSON.stringify({
-              quota: {
-                status: 'available',
-                windows: [],
-                balances: [
-                  { currency: 'USD', amount: '0.00' },
-                  { currency: 'CNY', amount: '1.00' },
-                ],
-              },
+              status: 'available',
+              windows: [],
+              balances: [
+                { currency: 'USD', amount: '0.00' },
+                { currency: 'CNY', amount: '1.00' },
+              ],
             }),
           ),
       ),

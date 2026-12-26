@@ -5,7 +5,8 @@ import { StepRefusal } from '@/lib/server/generation/steps/context';
 import { synthesizeNarration } from '@/lib/server/generation/steps/narration';
 import type { MediaConnection } from '@/lib/server/model-config/media';
 
-import { jsonRequest, testLogger } from './helpers';
+import { speechCall } from '../../helpers/speech-call';
+import { testLogger } from './helpers';
 
 const mocks = vi.hoisted(() => ({
   generateTTS: vi.fn(),
@@ -118,23 +119,6 @@ describe('narration step', () => {
     );
   });
 
-  it("uses the provider's default voice for a voice chosen for another provider", async () => {
-    await synthesizeNarration(
-      {
-        text: 'Hello',
-        audioId: 'a1',
-        connection,
-        requestedProviderId: 'another-tts',
-        requestedVoice: 'someone',
-      },
-      { log: testLogger() },
-    );
-    expect(mocks.generateTTS).toHaveBeenCalledWith(
-      expect.objectContaining({ voice: 'alloy' }),
-      'Hello',
-    );
-  });
-
   it.each([
     [{ ...connection, apiKey: undefined }, 'missing-api-key'],
     [{ ...connection, providerId: 'browser-native-tts' }, 'client-side-provider'],
@@ -148,10 +132,10 @@ describe('narration step', () => {
     expect(mocks.generateTTS).not.toHaveBeenCalled();
   });
 
-  it('answers the route exactly as the step does', async () => {
-    const body = { text: 'Hello class', audioId: 'a1', ttsVoice: 'nova', ttsSpeed: 1.2 };
-    const { POST } = await import('@/app/api/generate/tts/route');
-    const response = await POST(jsonRequest('http://localhost/api/generate/tts', body));
+  it('answers a call exactly as the step does', async () => {
+    const response = await speechCall('synthesizeSpeech', {
+      body: { text: 'Hello class', voice: 'nova', speed: 1.2 },
+    });
     expect(response.status).toBe(200);
     const routedCall = mocks.generateTTS.mock.calls[0];
 
@@ -161,25 +145,21 @@ describe('narration step', () => {
       { log: testLogger() },
     );
     expect(await response.json()).toEqual({
-      success: true,
-      audioId: 'a1',
-      base64: Buffer.from(stepped.audio).toString('base64'),
+      audio: Buffer.from(stepped.audio).toString('base64'),
       format: stepped.format,
     });
     expect(mocks.generateTTS.mock.calls[0]).toEqual(routedCall);
   });
 
-  it('answers a refusal with the 400 the route always answered', async () => {
+  it('answers a refusal with 400', async () => {
     mocks.resolveMediaSlot.mockResolvedValue({ ...connection, apiKey: undefined });
-    const { POST } = await import('@/app/api/generate/tts/route');
-    const response = await POST(
-      jsonRequest('http://localhost/api/generate/tts', { text: 'Hi', audioId: 'a1' }),
-    );
+    const response = await speechCall('synthesizeSpeech', { body: { text: 'Hi' } });
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({
-      success: false,
-      errorCode: 'MISSING_API_KEY',
-      error: 'No API key configured for TTS provider: openai-tts',
+      error: {
+        code: 'MISSING_API_KEY',
+        message: 'No API key configured for TTS provider: openai-tts',
+      },
     });
   });
 });

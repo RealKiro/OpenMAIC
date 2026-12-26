@@ -2,6 +2,7 @@ import type { DocumentStore, HttpDocumentWriteOptions } from '@openmaic/storage'
 
 import type { AppScene } from '@/lib/types/stage';
 import type {
+  CourseChangeStore,
   CreateOnlyDocumentStore,
   MutationOptions,
 } from '@/lib/persistence/owner-bound-document-store';
@@ -72,7 +73,7 @@ export function withPlainJsonDocumentWrites<TStore extends DocumentStore<AppScen
   if (typeof createOnly.mutateScene === 'function') {
     const mutateScene = createOnly.mutateScene.bind(store);
     Object.assign(methods, {
-      mutateScene: (...[stageId, sceneId, mutate, after]: Parameters<typeof mutateScene>) =>
+      mutateScene: (...[stageId, sceneId, mutate, ...rest]: Parameters<typeof mutateScene>) =>
         mutateScene(
           stageId,
           sceneId,
@@ -80,8 +81,33 @@ export function withPlainJsonDocumentWrites<TStore extends DocumentStore<AppScen
             const next = mutate(scene);
             return next ? omitUndefinedObjectMembers(next) : null;
           },
-          after,
+          ...rest,
         ),
+    });
+  }
+  if (typeof createOnly.mutateStage === 'function') {
+    const mutateStage = createOnly.mutateStage.bind(store);
+    Object.assign(methods, {
+      mutateStage: (...[stageId, mutate, ...rest]: Parameters<typeof mutateStage>) =>
+        mutateStage(
+          stageId,
+          (stage) => {
+            const next = mutate(stage);
+            return next ? omitUndefinedObjectMembers(next) : null;
+          },
+          ...rest,
+        ),
+    });
+  }
+  const changing = store as Partial<CourseChangeStore<AppScene, AppStage>>;
+  if (typeof changing.changeDocument === 'function') {
+    const changeDocument = changing.changeDocument.bind(store);
+    Object.assign(methods, {
+      changeDocument: (...[stageId, change]: Parameters<typeof changeDocument>) =>
+        changeDocument(stageId, (document) => {
+          const next = change(document);
+          return next && omitUndefinedObjectMembers(next);
+        }),
     });
   }
   if (typeof createOnly.createDocument === 'function') {

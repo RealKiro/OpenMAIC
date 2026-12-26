@@ -46,14 +46,16 @@ import { supportsVoiceRegistration } from '@/lib/audio/voice-registration';
 import { AGENT_COLOR_PALETTE, AGENT_DEFAULT_AVATARS } from '@/lib/constants/agent-defaults';
 import { listAccountVoicesForConnection } from '@/lib/server/audio/account-voices';
 import type { MediaConnection } from '@/lib/server/model-config/media';
+import type { CourseChangeStore } from '@/lib/persistence/owner-bound-document-store';
 import type { CheckpointInfo } from './course-tools';
 import { COURSE_STAGE_ID_DESCRIPTION } from './course-stage';
 import { markDocumentWritersSequential } from './course-tools';
+import { changeDocument } from './document-writes';
 import { runStageMutation } from './mutation-fence';
 import { hasConfiguredVoiceRegistrationCapability } from './voice-clone-tools';
 
 export type CourseDocument = MaicDocument<Scene, Stage>;
-export type CourseStore = DocumentStore<Scene, Stage>;
+export type CourseStore = DocumentStore<Scene, Stage> & Partial<CourseChangeStore<Scene, Stage>>;
 
 export interface RosterToolDeps {
   /** The owner-bound document store of the run's session owner. */
@@ -99,7 +101,7 @@ export function parseVoiceConfig(
  *
  * `list_voices` reports exactly this list, and `set_roster`'s binding
  * validation requires membership in it, so the agent can only ever bind a
- * voice it was actually shown (or just registered). One shared implementation
+ * listed voice. One shared implementation
  * for both.
  */
 export function agentVoiceCatalog(
@@ -126,7 +128,9 @@ export function agentVoiceCatalog(
     if (config.requiresApiKey && !hasKey()) continue;
     // An explicit deployment catalogue replaces presets for both listing and binding.
     if (slot?.voices?.length) {
-      providers.push({ ...config, voices: slot.voices.map((voice) => ({ ...voice })) });
+      const provider = { ...config, voices: slot.voices.map((voice) => ({ ...voice })) };
+      if (config.configuredCatalogueExcludesSavedVoices) return buildVoiceCatalog([provider]);
+      providers.push(provider);
       continue;
     }
 
@@ -145,23 +149,21 @@ export function agentVoiceCatalog(
  */
 async function persistRoster(
   store: CourseStore,
-  doc: CourseDocument,
+  stageId: string,
   roster: GeneratedAgentConfig[],
   signal?: AbortSignal,
 ): Promise<void> {
-  const now = Date.now();
-  const stage: Stage = {
-    ...doc.stage,
-    generatedAgentConfigs: roster,
-    agentIds: roster.map((agent) => agent.id),
-    updatedAt: now,
-  };
   await runStageMutation(signal, () =>
-    store.saveDocument({
-      stage,
-      scenes: doc.scenes,
-      outline: doc.outline,
-    }),
+    changeDocument(store, stageId, ({ stage, scenes, outline }) => ({
+      stage: {
+        ...stage,
+        generatedAgentConfigs: roster,
+        agentIds: roster.map((agent) => agent.id),
+        updatedAt: Date.now(),
+      },
+      scenes,
+      outline,
+    })),
   );
 }
 
@@ -194,7 +196,7 @@ const SET_ROSTER_AGENT_PARAMS = Type.Object({
   voice: Type.Optional(
     Type.String({
       description:
-        'TTS voice binding as a `providerId::voiceId` pair, e.g. "tts-provider::voice-name". Call list_voices first and bind exactly one pair from its return; a cloned voice binds the exact pair register_voice returned. Never invent an id. Omit to leave the voice unbound, which falls back to the provider default at call time.',
+        'TTS voice binding as a `providerId::voiceId` pair, e.g. "tts-provider::voice-name". Call list_voices first and bind exactly one pair from its return, including for cloned voices. Never invent an id. Omit to leave the voice unbound, which falls back to the provider default at call time.',
     }),
   ),
   voiceDesign: Type.Optional(
@@ -249,7 +251,7 @@ export function buildRosterTools(deps: RosterToolDeps): AgentTool<never, never>[
       'List every TTS voice this deployment actually serves and can bind to the roster: one flat entry per `providerId::voiceId` pair, with display name, language and gender. ' +
       'Call this BEFORE set_roster and bind `voice` from exactly one returned pair — never invent an id. ' +
       (hasVoiceRegistration
-        ? 'A cloned voice registered this session with register_voice appears here too.'
+        ? 'After register_voice, check this list for the clone before binding it.'
         : 'register_voice must not be attempted without a configured backend.'),
     parameters: LIST_VOICES_PARAMS,
     async execute(_id, _params, signal) {
@@ -280,7 +282,7 @@ export function buildRosterTools(deps: RosterToolDeps): AgentTool<never, never>[
       'Write the classroom roster as you and the user settled it in chat: pass every agent (exactly ONE teacher, at least 2 agents total) with name/role/persona and optional avatar/color/priority/voiceDesign. ' +
       'Personas are 2-3 concrete sentences naming personality and teaching/learning style, in the stage language. ' +
       'When supplying voiceDesign, always include gender as "male" or "female" (English only, matching identity) so non-English identities keep gender-aware voice binding after the roster is rewritten. ' +
-      'Bind `voice` as a `providerId::voiceId` pair from the list_voices result (or the exact pair register_voice returned for a cloned voice); never invent an id, and omit voice when no usable voice exists (narration then falls back to the provider default). ' +
+      'Bind `voice` as a `providerId::voiceId` pair from the list_voices result (including cloned voices); never invent an id, and omit voice when no usable voice exists (narration then falls back to the provider default). ' +
       'Persists `stage.generatedAgentConfigs` and drives scene/discussion generation from then on; re-calling replaces the roster.',
     parameters: SET_ROSTER_PARAMS,
     async execute(_id, params: Static<typeof SET_ROSTER_PARAMS>, signal) {
@@ -376,7 +378,7 @@ export function buildRosterTools(deps: RosterToolDeps): AgentTool<never, never>[
       });
 
       if (signal?.aborted) throw new Error('aborted');
-      await persistRoster(deps.store, doc, roster, signal);
+      await persistRoster(deps.store, stageId, roster, signal);
       deps.onCheckpoint({
         tool: 'set_roster',
         stageId,
@@ -425,6 +427,6 @@ export const ROSTER_TOOLS_PROMPT = [
   'The classroom roster is written with set_roster: pass every agent (exactly ONE teacher, at least 2 agents total) with name/role/persona and optional avatar/color/priority/voiceDesign. It persists stage.generatedAgentConfigs and drives scene/discussion generation; re-calling replaces the roster.',
   'When writing voiceDesign, always set gender to "male" or "female" (those English words only, matching identity). voiceDesign.gender is language-independent; without it a non-English identity cannot keep gender-aware voice binding after set_roster rewrites the roster.',
   'To bind a roster voice, call list_voices first and use exactly one returned `providerId::voiceId` pair; never invent a voice id.',
-  'A cloned voice registered this session with register_voice appears in list_voices and can be bound with the exact pair register_voice returned. For an earlier clone, check list_voices. If absent, re-register it if voice registration is available, bind a catalog voice, or omit voice. register_voice must not be attempted without a configured backend.',
+  'After register_voice, bind the clone only if list_voices returns its pair. For an earlier clone, check list_voices. If absent, re-register it if voice registration is available, bind a catalog voice, or omit voice. register_voice must not be attempted without a configured backend.',
   'Omit `voice` when no usable voice exists: narration falls back to the provider default.',
 ].join(' ');

@@ -1,12 +1,14 @@
 /**
  * What the workspace's model settings let the client do, read from the
- * server's view (`/api/model-config`): whether a language model is set up,
+ * server's view (`/api/v1/model-settings`): whether a language model is set up,
  * and which provider each media capability resolves to. The browser keeps no
  * provider state of its own (RFC #1701); every request resolves its models on
  * the server, so the client only needs these facts to decide what to show and
  * what to ask for (browser speech runs in the browser, for instance).
  */
+import { getModelInfo, getProvider } from '@/lib/ai/providers';
 import { MODEL_SLOTS, type SlotId } from '@/lib/config/model-slots';
+import type { ProviderId } from '@/lib/types/provider';
 import {
   voiceAccountFor,
   voiceRejectionScopeFor,
@@ -71,6 +73,33 @@ export function effectiveTarget(
     ...target
   } = effective;
   return target;
+}
+
+/**
+ * Whether a resolved chat target supports image inputs, mirroring server-side
+ * `languageModelFor` precedence: a server account uses its discovered model.
+ * For other providers the built-in catalogue wins when known and
+ * trusted, else the per-model `declaredVision` flag, else unsupported.
+ */
+export function targetSupportsVision(
+  target: EffectiveTarget | null | undefined,
+  view?: ModelSettingsView | null,
+): boolean {
+  if (!target?.modelId) return false;
+  if (getProvider(target.registryId as ProviderId)?.serverAdapter) {
+    const provider = view?.providers.find((entry) => entry.id === target.providerId);
+    const model = provider?.capabilities.chat?.models.find((entry) => entry.id === target.modelId);
+    return model?.capabilities?.vision === true;
+  }
+  const catalogueVision = getModelInfo(target.registryId as ProviderId, target.modelId)
+    ?.capabilities?.vision;
+  if (
+    target.declaredVision !== undefined &&
+    (target.catalogue === false || catalogueVision === undefined)
+  ) {
+    return target.declaredVision;
+  }
+  return catalogueVision === true;
 }
 
 /**

@@ -28,6 +28,7 @@
  * - https://mimo.mi.com/static/docs/api/chat/openai-api.md
  */
 
+import { OLIVE_API_BASE_URL } from '@/lib/config/olive';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createAzure } from '@ai-sdk/azure';
 import { createAnthropic } from '@ai-sdk/anthropic';
@@ -51,6 +52,7 @@ import type {
 } from '@/lib/types/provider';
 import { applyModelMetadata, getCatalogThinkingCapability } from './model-metadata';
 import { findModelById, getCatalogAliasModelId } from './model-aliases';
+import { CHATGPT_USAGE_SETTINGS_URL } from '@/lib/chatgpt-plan/shared';
 import {
   getDefaultThinkingConfig,
   getThinkingMode,
@@ -71,7 +73,12 @@ const log = createLogger('AIProviders');
 export type { ProviderId, ProviderConfig, ModelInfo, ModelConfig };
 
 /** Provider IDs whose logos are monochrome-dark and need `dark:invert` in dark mode */
-export const MONO_LOGO_PROVIDERS: ReadonlySet<string> = new Set(['openai', 'openrouter', 'ollama']);
+export const MONO_LOGO_PROVIDERS: ReadonlySet<string> = new Set([
+  'openai',
+  'openrouter',
+  'ollama',
+  'chatgpt-plan',
+]);
 
 /**
  * Provider registry
@@ -214,6 +221,21 @@ export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
         },
       },
     ],
+  },
+
+  // ChatGPT plan usage (preview): the server signs in with ChatGPT and sends
+  // Responses API requests on the user's plan. Its models come from the
+  // signed-in account (lib/server/chatgpt-plan), so the catalogue lists none.
+  'chatgpt-plan': {
+    id: 'chatgpt-plan',
+    name: 'ChatGPT plan',
+    type: 'openai',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    requiresApiKey: false,
+    serverAdapter: { usageUrl: CHATGPT_USAGE_SETTINGS_URL },
+    replaysReasoning: true,
+    icon: '/logos/openai.svg',
+    models: [],
   },
 
   azure: {
@@ -667,6 +689,14 @@ export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
     requiresApiKey: true,
     icon: '/logos/glm.svg',
     models: [
+      // GLM-5.4 uses the same always-on thinking controls as GLM-5.3.
+      {
+        id: 'glm-5.4',
+        name: 'GLM-5.4',
+        contextWindow: 1000000,
+        outputWindow: 128000,
+        capabilities: { streaming: true, tools: true, vision: true },
+      },
       // GLM-5.3 Series - Flagship; thinking cannot be disabled, only scaled
       // via reasoning_effort low/high/max (the API rejects "disabled").
       {
@@ -1068,6 +1098,27 @@ export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
     requiresApiKey: true,
     icon: '/logos/minimax.svg',
     models: [
+      {
+        id: 'MiniMax-M4',
+        name: 'MiniMax M4',
+        contextWindow: 1000000,
+        outputWindow: 131072,
+        capabilities: { streaming: true, tools: true, vision: true },
+      },
+      {
+        id: 'MiniMax-M3.1-Flash',
+        name: 'MiniMax M3.1 Flash',
+        contextWindow: 1000000,
+        outputWindow: 524288,
+        capabilities: { streaming: true, tools: true, vision: true },
+      },
+      {
+        id: 'DeepSeek-Flash',
+        name: 'DeepSeek Flash',
+        contextWindow: 1000000,
+        outputWindow: 393216,
+        capabilities: { streaming: true, tools: true, vision: true },
+      },
       {
         id: 'MiniMax-M3',
         name: 'MiniMax M3',
@@ -1477,6 +1528,25 @@ export const PROVIDERS: Record<ProviderId, ProviderConfig> = {
     ],
   },
 
+  olive: {
+    id: 'olive',
+    name: 'Olive',
+    type: 'openai',
+    defaultBaseUrl: OLIVE_API_BASE_URL,
+    requiresApiKey: true,
+    replaysReasoning: true,
+    icon: '/logos/olive.svg',
+    models: [
+      {
+        id: 'olive-chat',
+        name: 'Olive Chat',
+        contextWindow: 1048576,
+        outputWindow: 393216,
+        capabilities: { streaming: true, tools: true, vision: true },
+      },
+    ],
+  },
+
   tokendance: {
     id: 'tokendance',
     name: 'TokenDance',
@@ -1640,6 +1710,7 @@ export interface ModelWithInfo {
  * two cannot drift apart again.
  */
 export function preservesReasoning(providerId: string, modelId: string): boolean {
+  if (PROVIDERS[providerId as ProviderId]?.replaysReasoning) return true;
   if (providerId === 'kimi' && modelId === 'kimi-k3') return true;
   return getCatalogThinkingCapability(providerId, modelId)?.requestAdapter === 'deepseek';
 }
@@ -1718,6 +1789,11 @@ function getUncataloguedThinkingBodyParams(
   config: ThinkingConfig,
   mode: ReturnType<typeof getThinkingMode>,
 ): { params: Record<string, unknown>; disablesThinking: boolean } | undefined {
+  // Deployments behind OpenAI-compatible gateways whose upstream rejects the
+  // generic vLLM-style switch (it answers 502 for chat_template_kwargs) can opt
+  // out of sending it to uncatalogued models entirely.
+  if (process.env.OPENMAIC_UNCATALOGUED_THINKING_BODY_PARAMS === 'off') return undefined;
+
   if (mode !== 'enabled' && mode !== 'disabled') return undefined;
 
   const thinkingEnabled = mode === 'enabled';
@@ -2344,6 +2420,12 @@ export function getModel(config: ModelConfig): ModelWithInfo {
   const provider = getProviderConfig(config.providerId);
   const requiresApiKey = config.requiresApiKey ?? provider?.requiresApiKey ?? true;
 
+  if (provider?.serverAdapter) {
+    throw new Error(
+      `${config.providerId} models are built on the server from its signed-in account, not from a key.`,
+    );
+  }
+
   if (provider && providerType && providerType !== provider.type) {
     throw new Error(
       `Provider type mismatch for ${config.providerId}: expected ${provider.type}, received ${providerType}.`,
@@ -2376,8 +2458,10 @@ export function getModel(config: ModelConfig): ModelWithInfo {
   // here so every hop of a request to a client-supplied base URL is re-checked;
   // without one, requests go through the global fetch exactly as before
   // (resolved at call time, so tests that stub it keep working).
-  const baseTransportFetch: typeof fetch =
-    config.fetchImpl ?? ((fetchInput, fetchInit) => globalThis.fetch(fetchInput, fetchInit));
+  const wrapFetch = config.wrapFetch ?? ((send: typeof fetch) => send);
+  const baseTransportFetch: typeof fetch = wrapFetch(
+    config.fetchImpl ?? ((fetchInput, fetchInit) => globalThis.fetch(fetchInput, fetchInit)),
+  );
   // See LLM_FETCH_TIMEOUT_MS: every outbound LLM request — whatever transport
   // it ends up on — carries the extended-timeout dispatcher.
   const transportFetch: typeof fetch = async (fetchInput, fetchInit) => {
@@ -2514,7 +2598,7 @@ export function getModel(config: ModelConfig): ModelWithInfo {
                 stripReasoningContentInRequestBody(body);
               } else {
                 restoreReasoningContentInRequestBody(body);
-                if (deepseekAdapter) {
+                if (deepseekAdapter || PROVIDERS[providerId]?.replaysReasoning) {
                   for (const message of body.messages ?? []) {
                     if (message?.role === 'assistant' && message.reasoning_content === undefined) {
                       message.reasoning_content = '';
@@ -2592,7 +2676,9 @@ export function getModel(config: ModelConfig): ModelWithInfo {
           }
 
           if (isStreamingRequest) {
-            return response;
+            // wrapResponseWithReasoning took over response.body; returning the
+            // original response would hand the SDK a locked stream.
+            return normalizedReasoningResponse;
           }
 
           try {
@@ -2653,6 +2739,8 @@ export function getModel(config: ModelConfig): ModelWithInfo {
         anthropicOptions.apiKey = effectiveApiKey;
       }
       if (config.providerId === 'minimax') {
+        // Keep the MiniMax identity on the SDK model so thinking options resolve for any model id.
+        anthropicOptions.name = 'minimax.messages';
         anthropicOptions.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
           const capability = getCatalogThinkingCapability(config.providerId, config.modelId);
           const thinkingCtx = (globalThis as Record<string, unknown>).__thinkingContext as
@@ -2663,6 +2751,7 @@ export function getModel(config: ModelConfig): ModelWithInfo {
           if (
             capability?.requestAdapter === 'anthropic' &&
             capability.control !== 'none' &&
+            capability.toggleable !== false &&
             getThinkingMode(thinking) === 'disabled' &&
             init?.body &&
             typeof init.body === 'string'
@@ -2707,7 +2796,7 @@ export function getModel(config: ModelConfig): ModelWithInfo {
       if (config.proxy) {
         const proxy = config.proxy;
         const agents = new Map<number, unknown>();
-        googleOptions.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        googleOptions.fetch = wrapFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
           const { ProxyAgent, fetch: undiciFetch } = (await import(
             /* webpackIgnore: true */ 'undici'
           )) as {
@@ -2732,7 +2821,7 @@ export function getModel(config: ModelConfig): ModelWithInfo {
             dispatcher: agent,
           });
           return response as Response;
-        }) as typeof fetch;
+        }) as typeof fetch);
       } else {
         googleOptions.fetch = transportFetch;
       }
@@ -2844,6 +2933,10 @@ export function getProvider(providerId: ProviderId): ProviderConfig | undefined 
  * documents 1024k / 1024k and image input, but callers send `outputWindow` as
  * `max_tokens` without subtracting the prompt, which exceeds Ark's
  * input+output limit, so that ceiling is omitted.
+ *
+ * Xiaomi MiMo Token Plan (subscription page, 2026-11-23): UltraSpeed comes with
+ * the Pro and Max tiers; the pay-as-you-go API offers it only on request.
+ * Windows and capabilities are the model page's shared V2.6 row.
  */
 const PLAN_ONLY_MODELS: Partial<Record<ProviderId, readonly ModelInfo[]>> = {
   kimi: [
@@ -2918,6 +3011,15 @@ const PLAN_ONLY_MODELS: Partial<Record<ProviderId, readonly ModelInfo[]>> = {
       id: 'kimi-k2.8-preview',
       name: 'Kimi K2.8 Preview',
       contextWindow: 1048576,
+      capabilities: { streaming: true, tools: true, vision: true },
+    },
+  ],
+  xiaomi: [
+    {
+      id: 'mimo-v2.6-pro-ultraspeed',
+      name: 'MiMo V2.6 Pro UltraSpeed',
+      contextWindow: 1048576,
+      outputWindow: 131072,
       capabilities: { streaming: true, tools: true, vision: true },
     },
   ],

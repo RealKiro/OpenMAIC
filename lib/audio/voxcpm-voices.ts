@@ -1,11 +1,17 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { db, type VoiceProfileRecord } from '@/lib/device-storage/database';
 import { deviceOwnerKey } from '@/lib/device-storage/owner-key';
-import { voiceAccountScope } from '@/lib/audio/voice-account';
+import {
+  savedVoiceIsAvailable,
+  voiceAccountScope,
+  type AccountVoiceCatalogue,
+} from '@/lib/audio/voice-account';
+import { TTS_PROVIDERS } from '@/lib/audio/constants';
+import { findSlot } from '@/lib/model-settings/client';
 import { useModelSettingsView } from '@/lib/model-settings/use-model-settings';
-import type { TTSVoiceInfo } from '@/lib/audio/types';
+import type { BuiltInTTSProviderId, TTSVoiceInfo } from '@/lib/audio/types';
 import {
   VOXCPM_AUTO_VOICE,
   VOXCPM_AUTO_VOICE_ID,
@@ -17,14 +23,15 @@ import {
   type VoxCPMProviderOptions,
   type VoxCPMVoicePromptContext,
 } from '@/lib/audio/voxcpm';
+import { blobToBase64 } from '@/lib/speech-client';
 import {
-  deleteRegisteredVoice,
   ensureRegisteredVoice,
   registerVoiceFromReference,
   type VoiceRegistrationRequestConfig,
 } from '@/lib/audio/voice-registration-client';
 import {
   InvalidReferenceAudioError,
+  ReferenceSampleError,
   MIN_REFERENCE_DURATION_SECONDS,
   MINIMAX_MIN_REFERENCE_DURATION_SECONDS,
   QWEN_MIN_REFERENCE_DURATION_SECONDS,
@@ -51,19 +58,6 @@ function createId(): string {
     return crypto.randomUUID();
   }
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-async function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error || new Error('Failed to read reference audio'));
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIndex = result.indexOf(',');
-      resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result);
-    };
-    reader.readAsDataURL(blob);
-  });
 }
 
 function isWavAudio(blob: Blob, fileName?: string): boolean {
@@ -155,6 +149,10 @@ async function decodeAudioBlob(blob: Blob): Promise<AudioBuffer> {
   try {
     const arrayBuffer = await blob.arrayBuffer();
     return await audioContext.decodeAudioData(arrayBuffer.slice(0));
+  } catch (error) {
+    throw new ReferenceSampleError('VOICE_SAMPLE_UNREADABLE', 'Unable to decode the audio', {
+      cause: error,
+    });
   } finally {
     await audioContext.close().catch(() => undefined);
   }
@@ -188,14 +186,24 @@ export function normalizeMiniMaxReferenceAudio(file: File) {
   return normalizeCloneReferenceAudio(file, file.name, MINIMAX_MIN_REFERENCE_DURATION_SECONDS);
 }
 
+export function normalizeElevenLabsReferenceAudio(file: File) {
+  return normalizeCloneReferenceAudio(file, file.name, MIN_REFERENCE_DURATION_SECONDS);
+}
+
 export async function validateVoxCPMReferenceAudio(blob: Blob): Promise<void> {
   if (blob.size > VOXCPM_REFERENCE_AUDIO_MAX_BYTES) {
-    throw new Error('Reference audio must be 10 MB or smaller');
+    throw new ReferenceSampleError(
+      'VOICE_SAMPLE_TOO_LARGE',
+      'Reference audio must be 10 MB or smaller',
+    );
   }
 
   const audioBuffer = await decodeAudioBlob(blob);
   if (audioBuffer.duration > VOXCPM_REFERENCE_AUDIO_MAX_SECONDS) {
-    throw new Error('Reference audio must be 60 seconds or shorter');
+    throw new ReferenceSampleError(
+      'VOICE_SAMPLE_TOO_LARGE',
+      'Reference audio must be 60 seconds or shorter',
+    );
   }
 }
 
@@ -215,7 +223,10 @@ export async function normalizeVoxCPMReferenceAudio(
 
   const wavBlob = await audioBlobToWav(blob);
   if (wavBlob.size > VOXCPM_REFERENCE_AUDIO_MAX_BYTES) {
-    throw new Error('Reference audio must be 10 MB or smaller after conversion');
+    throw new ReferenceSampleError(
+      'VOICE_SAMPLE_TOO_LARGE',
+      'Reference audio must be 10 MB or smaller after conversion',
+    );
   }
   return {
     blob: wavBlob,
@@ -335,10 +346,14 @@ export function useVoxCPMVoiceProfiles() {
   return { profiles, loading, refresh, addPromptVoice, addCloneVoice, deleteVoice };
 }
 
-export function useAllVoiceProfiles() {
-  const account = voiceAccountScope(useModelSettingsView(), 'minimax-tts');
+export function useAllVoiceProfiles(catalogue?: AccountVoiceCatalogue) {
+  const view = useModelSettingsView();
+  const target = view && findSlot(view, 'tts')?.effective;
+  const providerId = target?.status === 'assigned' ? target.registryId : undefined;
+  const account = voiceAccountScope(view);
   const [result, setResult] = useState<{
     account?: string;
+    providerId?: string;
     scope?: string;
     profiles: VoiceProfileRecord[];
     error?: string;
@@ -356,15 +371,18 @@ export function useAllVoiceProfiles() {
       ]);
       if (request !== read.current) return;
       const scope = ownerKey ? `${ownerKey}:${account}` : undefined;
-      const profiles = rows.filter(
-        (row) => row.providerId !== 'minimax-tts' || (!!scope && row.accountScope === scope),
-      );
+      const profiles = rows.filter((row) => {
+        if (!TTS_PROVIDERS[row.providerId as BuiltInTTSProviderId]?.supportsAccountVoices)
+          return true;
+        return row.providerId === providerId && !!scope && row.accountScope === scope;
+      });
       profiles.sort((a, b) => b.updatedAt - a.updatedAt);
-      setResult({ account, scope, profiles });
+      setResult({ account, providerId, scope, profiles });
     } catch (error) {
       if (request === read.current) {
         setResult({
           account,
+          providerId,
           profiles: [],
           error: error instanceof Error ? error.message : String(error),
         });
@@ -372,7 +390,7 @@ export function useAllVoiceProfiles() {
     } finally {
       if (request === read.current) setLoading(false);
     }
-  }, [account]);
+  }, [account, providerId]);
 
   useEffect(() => {
     void refresh();
@@ -390,22 +408,35 @@ export function useAllVoiceProfiles() {
   }, [refresh]);
 
   // A new provider must never render the preceding account's rows while IndexedDB is read.
-  const current = result?.account === account ? result : undefined;
+  const current =
+    result?.account === account && result?.providerId === providerId ? result : undefined;
+  const profiles = useMemo(
+    () =>
+      catalogue
+        ? (current?.profiles.filter((profile) => savedVoiceIsAvailable(profile, catalogue)) ?? [])
+        : (current?.profiles ?? []),
+    [current, catalogue],
+  );
   return {
-    profiles: current?.profiles ?? [],
+    profiles,
     loading: loading || !current,
     refresh,
-    miniMaxAccountScope: current?.scope,
+    accountScope: current?.scope,
     error: current?.error,
   };
 }
 
-export async function saveMiniMaxVoice(id: string, name: string, accountScope: string) {
+export async function saveAccountVoice(
+  providerId: string,
+  id: string,
+  name: string,
+  accountScope: string,
+) {
   const now = Date.now();
   await db.voiceProfiles.put({
     id,
     name: name.trim(),
-    providerId: 'minimax-tts',
+    providerId,
     kind: 'clone',
     accountScope,
     createdAt: now,
@@ -414,11 +445,15 @@ export async function saveMiniMaxVoice(id: string, name: string, accountScope: s
   notifyVoiceProfilesChanged();
 }
 
-export async function removeLocalMiniMaxVoice(id: string, accountScope: string) {
+export async function removeLocalAccountVoice(
+  providerId: string,
+  id: string,
+  accountScope: string,
+) {
   await db.voiceProfiles
     .where('id')
     .equals(id)
-    .and((row) => row.providerId === 'minimax-tts' && row.accountScope === accountScope)
+    .and((row) => row.providerId === providerId && row.accountScope === accountScope)
     .delete();
   notifyVoiceProfilesChanged();
 }
@@ -478,16 +513,12 @@ export function useQwenVoiceProfiles() {
     [refresh],
   );
 
+  /** Removes the local profile only: the provider keeps its voice. */
   const deleteVoice = useCallback(
     async (id: string) => {
-      const vendorDeleted = await deleteRegisteredVoice('qwen-tts', id);
-      if (!vendorDeleted) {
-        console.warn('[QwenVoiceProfiles] Provider deletion failed; removing local profile');
-      }
       await db.voiceProfiles.delete(id);
       await refresh();
       notifyVoiceProfilesChanged();
-      return vendorDeleted;
     },
     [refresh],
   );

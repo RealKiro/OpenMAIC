@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { setModelSettingsViewForTests } from '../helpers/model-settings-view';
+import {
+  OTHER_MODEL,
+  RESTRICTED_VOICE,
+  RESTRICTED_VOICE_MODEL,
+  useModelRestrictedOpenAIVoice,
+} from '../helpers/model-restricted-tts-voice';
 
 const mocks = vi.hoisted(() => ({
   settingsState: vi.fn(),
@@ -66,12 +72,7 @@ const retryOptions = {
 };
 
 function jsonResponse(status: number, body: unknown) {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    statusText: status === 429 ? 'Too Many Requests' : status === 401 ? 'Unauthorized' : 'OK',
-    json: async () => body,
-  };
+  return Response.json(body, { status });
 }
 
 describe('narration TTS retries', () => {
@@ -112,11 +113,12 @@ describe('narration TTS retries', () => {
   it('retries transient TTS failures before storing audio', async () => {
     const { generateAndStoreTTS } = await import('@/lib/audio/narration-tts');
     mockFetch
-      .mockResolvedValueOnce(jsonResponse(503, { error: 'provider overloaded' }))
+      .mockResolvedValueOnce(
+        jsonResponse(503, { error: { code: 'UPSTREAM_ERROR', message: 'provider overloaded' } }),
+      )
       .mockResolvedValueOnce(
         jsonResponse(200, {
-          success: true,
-          base64: btoa('audio-data'),
+          audio: btoa('audio-data'),
           format: 'wav',
         }),
       );
@@ -141,30 +143,32 @@ describe('narration TTS retries', () => {
     );
   });
 
-  it("narrates with a voice the slot's model can speak", async () => {
-    const { generateAndStoreTTS } = await import('@/lib/audio/narration-tts');
-    // Marin needs gpt-4o-mini-tts; the slot speaks with tts-1.
-    mocks.settingsState.mockReturnValue({
-      ...mocks.settingsState(),
-      ttsVoiceProviderId: 'openai-tts',
-      ttsVoice: 'marin',
+  describe('with a voice restricted to one model', () => {
+    useModelRestrictedOpenAIVoice();
+
+    it("narrates with a voice the slot's model can speak", async () => {
+      const { generateAndStoreTTS } = await import('@/lib/audio/narration-tts');
+      // The voice needs RESTRICTED_VOICE_MODEL; the slot speaks with OTHER_MODEL.
+      mocks.settingsState.mockReturnValue({
+        ...mocks.settingsState(),
+        ttsVoiceProviderId: 'openai-tts',
+        ttsVoice: RESTRICTED_VOICE,
+      });
+      setModelSettingsViewForTests({ tts: { registryId: 'openai-tts', modelId: OTHER_MODEL } });
+      mockFetch.mockResolvedValueOnce(jsonResponse(200, { audio: btoa('audio'), format: 'wav' }));
+
+      await generateAndStoreTTS('request-model', 'Hello class');
+      const body = JSON.parse(String(mockFetch.mock.calls[0][1]?.body));
+      expect(body.voice).toBe('alloy');
+
+      // On RESTRICTED_VOICE_MODEL the same voice is kept.
+      setModelSettingsViewForTests({
+        tts: { registryId: 'openai-tts', modelId: RESTRICTED_VOICE_MODEL },
+      });
+      mockFetch.mockResolvedValueOnce(jsonResponse(200, { audio: btoa('audio'), format: 'wav' }));
+      await generateAndStoreTTS('request-model-2', 'Hello class');
+      expect(JSON.parse(String(mockFetch.mock.calls[1][1]?.body)).voice).toBe(RESTRICTED_VOICE);
     });
-    setModelSettingsViewForTests({ tts: { registryId: 'openai-tts', modelId: 'tts-1' } });
-    mockFetch.mockResolvedValueOnce(
-      jsonResponse(200, { success: true, base64: btoa('audio'), format: 'wav' }),
-    );
-
-    await generateAndStoreTTS('request-model', 'Hello class');
-    const body = JSON.parse(String(mockFetch.mock.calls[0][1]?.body));
-    expect(body.ttsVoice).toBe('alloy');
-
-    // On gpt-4o-mini-tts the same voice is kept.
-    setModelSettingsViewForTests({ tts: { registryId: 'openai-tts', modelId: 'gpt-4o-mini-tts' } });
-    mockFetch.mockResolvedValueOnce(
-      jsonResponse(200, { success: true, base64: btoa('audio'), format: 'wav' }),
-    );
-    await generateAndStoreTTS('request-model-2', 'Hello class');
-    expect(JSON.parse(String(mockFetch.mock.calls[1][1]?.body)).ttsVoice).toBe('marin');
   });
 
   it('falls back once from a missing narrator clone to the global voice', async () => {
@@ -189,13 +193,13 @@ describe('narration TTS retries', () => {
     mockFetch
       .mockResolvedValueOnce(
         jsonResponse(400, {
-          errorCode: 'QWEN_VC_VOICE_NOT_FOUND',
-          error: 'The cloned Qwen voice no longer exists.',
+          error: {
+            code: 'QWEN_VC_VOICE_NOT_FOUND',
+            message: 'The cloned Qwen voice no longer exists.',
+          },
         }),
       )
-      .mockResolvedValueOnce(
-        jsonResponse(200, { success: true, base64: btoa('fallback-audio'), format: 'wav' }),
-      );
+      .mockResolvedValueOnce(jsonResponse(200, { audio: btoa('fallback-audio'), format: 'wav' }));
 
     await expect(
       generateAndStoreTTS('request-fallback', 'Hello class', undefined, undefined, {
@@ -207,18 +211,17 @@ describe('narration TTS retries', () => {
     const firstBody = JSON.parse(String(mockFetch.mock.calls[0][1]?.body));
     const secondBody = JSON.parse(String(mockFetch.mock.calls[1][1]?.body));
     expect(firstBody).toMatchObject({
-      ttsVoice: 'deleted-clone-id',
+      voice: 'deleted-clone-id',
     });
-    expect(secondBody).toMatchObject({ ttsVoice: 'Cherry' });
+    expect(secondBody).toMatchObject({ voice: 'Cherry' });
     expect(mocks.toastWarning).toHaveBeenCalledOnce();
   });
 
   it('reports the allocated id even when the local cache write fails', async () => {
     const { generateAndStoreTTS } = await import('@/lib/audio/narration-tts');
-    mockFetch.mockResolvedValue(
+    mockFetch.mockImplementation(async () =>
       jsonResponse(200, {
-        success: true,
-        base64: btoa('audio-data'),
+        audio: btoa('audio-data'),
         format: 'wav',
       }),
     );

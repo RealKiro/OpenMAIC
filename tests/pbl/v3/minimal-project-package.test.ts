@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import JSZip from 'jszip';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -11,10 +10,11 @@ vi.mock('server-only', () => ({}));
 import { installedProject } from '@/lib/server/pbl-v3/catalog';
 import { validateProjectPackage, packagedStageSkill } from '@/lib/server/pbl-v3/project-package';
 import {
-  readClassroomProjects,
-  validateClassroomPackageCompatibility,
-} from '@/lib/pbl/v3/package-client';
+  checkPackageCompatibility,
+  readPackagedProjects,
+} from '@/lib/server/course-import/projects';
 import { evaluationFor, evaluationCommand, evaluationPassed } from '@/lib/server/pbl-v3/evaluation';
+import { openBytes } from '../../import/_package';
 
 const run = promisify(execFile);
 describe('independently authored minimal course archive', () => {
@@ -25,16 +25,16 @@ describe('independently authored minimal course archive', () => {
     root = await mkdtemp(join(tmpdir(), 'pbl-minimal-example-'));
     const output = join(root, 'course.maic.zip');
     await run(process.execPath, [resolve('scripts/build-pbl-example.mjs'), output]);
-    const zip = await JSZip.loadAsync(await readFile(output));
-    manifest = JSON.parse(await zip.file('manifest.json')!.async('text'));
-    [bundle] = await readClassroomProjects(zip, manifest.pblProjects!);
+    const archive = await openBytes(await readFile(output));
+    manifest = JSON.parse(new TextDecoder().decode(await archive.read('manifest.json')));
+    [bundle] = await readPackagedProjects(archive, manifest.pblProjects!);
   });
   afterAll(async () => {
     if (root) await rm(root, { recursive: true, force: true });
   });
 
   it('loads every authored resource and binds its own teaching, starter and evaluation', async () => {
-    validateClassroomPackageCompatibility(manifest);
+    checkPackageCompatibility(manifest);
     const { project } = validateProjectPackage(bundle);
     expect(() => installedProject(project.ref)).toThrow();
     expect(manifest.scenes).toHaveLength(1);
@@ -61,8 +61,12 @@ describe('independently authored minimal course archive', () => {
     expect(Object.keys(project.files).sort()).toEqual(['PLAN.md', 'src/main.py']);
     const stage = project.definition.milestones[0].stages[3];
     const skill = packagedStageSkill(project, stage, 'message:3', 'coder');
-    expect(skill.content['A-implement.md']).toContain('src/main.py');
-    expect(skill.content['A-implement.md']).toContain(bundle.files['skills/SKILL.md']);
+    // The shared Skill is bound once, apart from the section this step declares.
+    expect(skill.root).toBe(bundle.files['skills/SKILL.md']);
+    expect(skill.sections).toEqual([
+      { name: 'A-implement.md', text: bundle.files['skills/A-implement.md'] },
+    ]);
+    expect(skill.sections[0].text).toContain('src/main.py');
     expect(skill.documents).toEqual([
       { path: 'docs/brief.md', text: bundle.files['docs/brief.md'] },
     ]);

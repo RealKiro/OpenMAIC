@@ -14,6 +14,7 @@
  * - ElevenLabs TTS: https://elevenlabs.io/docs/api-reference/text-to-speech/convert
  * - Google Gemini TTS: https://ai.google.dev/gemini-api/docs/speech-generation
  * - DeepSeek TTS: https://api-docs.deepseek.com/guides/tts
+ * - Olive: a token plan connected by signing in
  * - Browser Native: Web Speech API (client-side only)
  *
  * HOW TO ADD A NEW PROVIDER:
@@ -94,6 +95,8 @@
  * - URL-based: For providers returning audio URL (download in second step)
  */
 
+import 'server-only';
+
 import type { TTSModelConfig } from './types';
 import { TTSVoiceUnavailableError } from './provider-error';
 import { isCustomTTSProvider } from './types';
@@ -114,6 +117,7 @@ import {
   type VoxCPMProviderOptions,
 } from './voxcpm';
 import { createLogger } from '@/lib/logger';
+import { MAX_PROVIDER_MEDIA_BYTES } from '@/lib/media/bounded-download';
 import {
   audioEndpointPolicy,
   audioProviderFetch,
@@ -127,6 +131,7 @@ import {
   DEEPSEEK_TOOLS_DEFAULT_BASE_URL,
   deepseekToolsEndpoint,
 } from '@/lib/web-search/deepseek-endpoint';
+import { runServiceCall } from '@/lib/server/service-calls/scope';
 
 const log = createLogger('TTSProviders');
 
@@ -137,11 +142,15 @@ const log = createLogger('TTSProviders');
  * provider, the operator policy for an unmanaged provider's default endpoint.
  */
 function ttsFetch(
-  target: AudioEndpointTarget | undefined,
+  target: (AudioEndpointTarget & Pick<TTSModelConfig, 'retryConnectTimeout'>) | undefined,
   url: string,
   init: RequestInit,
 ): Promise<Response> {
-  return audioProviderFetch(url, init, audioEndpointPolicy(target));
+  return audioProviderFetch(url, init, {
+    ...audioEndpointPolicy(target),
+    ...(target?.retryConnectTimeout && { retryConnectTimeout: true }),
+    maxResponseBytes: MAX_PROVIDER_MEDIA_BYTES,
+  });
 }
 
 /**
@@ -306,10 +315,11 @@ export function throwIfTtsRateLimited(
  * cancel aborts the in-flight fetch within seconds and a hung provider fails
  * with {@link TTSRequestTimeoutError} instead of hanging forever.
  */
-export async function generateTTS(
-  config: TTSModelConfig,
-  text: string,
-): Promise<TTSGenerationResult> {
+export function generateTTS(config: TTSModelConfig, text: string): Promise<TTSGenerationResult> {
+  return runServiceCall({ kind: 'tts', purpose: 'speech' }, () => synthesize(config, text));
+}
+
+async function synthesize(config: TTSModelConfig, text: string): Promise<TTSGenerationResult> {
   const provider = TTS_PROVIDERS[config.providerId as keyof typeof TTS_PROVIDERS];
 
   // Validate API key if required (only for built-in providers with known config)
@@ -341,6 +351,8 @@ export async function generateTTS(
         return await generateXiaomiTTS(config, text, signal);
       case 'deepseek-tts':
         return await generateDeepSeekTTS(config, text, signal);
+      case 'olive-tts':
+        return await generateOliveTTS(config, text, signal);
       case 'doubao-tts':
         return await generateDoubaoTTS(config, text, signal);
       case 'elevenlabs-tts':
@@ -387,7 +399,8 @@ async function generateOpenAITTS(
 ): Promise<TTSGenerationResult> {
   const baseUrl = config.baseUrl || TTS_PROVIDERS['openai-tts'].defaultBaseUrl;
 
-  // Use gpt-4o-mini-tts for best quality and intelligent realtime applications
+  // Without a model, the registry's fallback: what a provider-only reference
+  // resolves and authorizes on the server.
   const response = await ttsFetch(config, `${baseUrl}/audio/speech`, {
     method: 'POST',
     headers: {
@@ -395,7 +408,7 @@ async function generateOpenAITTS(
       'Content-Type': 'application/json; charset=utf-8',
     },
     body: JSON.stringify({
-      model: config.modelId || 'gpt-4o-mini-tts',
+      model: config.modelId || TTS_PROVIDERS['openai-tts'].fallbackModelId,
       input: text,
       voice: config.voice,
       speed: config.speed || 1.0,
@@ -619,8 +632,7 @@ async function validateTTSAudioResponse(
     firstByte === 0x3c; // '<'
 
   if (isHtml) {
-    const textSnippet = new TextDecoder('utf-8').decode(bytes).slice(0, 300);
-    log.warn(`${provider} TTS returned HTML instead of audio: ${textSnippet}`);
+    log.warn(`${provider} TTS returned HTML instead of audio (${bytes.byteLength} bytes)`);
     throw new TTSInvalidResponseError(
       provider,
       `${provider} TTS returned an HTML response instead of audio. Check provider base URL.`,
@@ -633,8 +645,7 @@ async function validateTTSAudioResponse(
     firstByte === 0x5b; // '['
 
   if (isJson) {
-    const textSnippet = new TextDecoder('utf-8').decode(bytes).slice(0, 300);
-    log.warn(`${provider} TTS returned JSON instead of audio: ${textSnippet}`);
+    log.warn(`${provider} TTS returned JSON instead of audio (${bytes.byteLength} bytes)`);
     throw new TTSInvalidResponseError(
       provider,
       `${provider} TTS returned a JSON response instead of audio.`,
@@ -642,8 +653,7 @@ async function validateTTSAudioResponse(
   }
 
   if (lowerContentType.includes('text/plain')) {
-    const textSnippet = new TextDecoder('utf-8').decode(bytes).slice(0, 300);
-    log.warn(`${provider} TTS returned text/plain instead of audio: ${textSnippet}`);
+    log.warn(`${provider} TTS returned text/plain instead of audio (${bytes.byteLength} bytes)`);
     throw new TTSInvalidResponseError(
       provider,
       `${provider} TTS returned text/plain instead of audio.`,
@@ -1364,6 +1374,14 @@ async function generateElevenLabsTTS(
   if (!response.ok) {
     throwIfTtsRateLimited('ElevenLabs', response.status, response.headers?.get('retry-after'));
     const errorText = await response.text().catch(() => response.statusText);
+    let code: unknown;
+    try {
+      const detail = JSON.parse(errorText)?.detail;
+      code = detail?.code ?? detail?.status;
+    } catch {
+      // A gateway may send a plain-text error.
+    }
+    if (code === 'voice_not_found') throw new TTSVoiceUnavailableError();
     throw new Error(`ElevenLabs TTS API error: ${errorText || response.statusText}`);
   }
 
@@ -1476,13 +1494,14 @@ async function generateDoubaoTTS(
 
   const responseText = await response.text();
   const audioChunks: Uint8Array[] = [];
+  let completed = false;
 
   // Doubao streams a run of concatenated JSON objects with no delimiter. Split
   // them string-aware (see splitConcatenatedJsonObjects) — a naive `{`/`}` depth
   // counter miscounts braces that appear inside a string value (e.g. an error
   // `message` containing `}`), which corrupts the object boundaries.
   for (const objectText of splitConcatenatedJsonObjects(responseText)) {
-    let chunk: { code: number; message?: string; data?: string };
+    let chunk: { code: number; message?: string; data?: string; usage?: { text_words?: number } };
     try {
       chunk = JSON.parse(objectText);
     } catch {
@@ -1491,7 +1510,14 @@ async function generateDoubaoTTS(
 
     if (chunk.code === 0 && chunk.data) {
       audioChunks.push(new Uint8Array(Buffer.from(chunk.data, 'base64')));
+      // The single-object HTTP response can carry the audio and final usage together.
+      // A complete first frame followed by a truncated second frame is still a stream.
+      const words = chunk.usage?.text_words;
+      if (typeof words === 'number' && Number.isSafeInteger(words) && words >= 0) {
+        completed = objectText === responseText.trim();
+      }
     } else if (chunk.code === 20000000) {
+      completed = true;
       break;
     } else if (chunk.code && chunk.code !== 0) {
       if (doubaoRefusedSpeaker(chunk.message)) throw new TTSVoiceUnavailableError();
@@ -1504,6 +1530,9 @@ async function generateDoubaoTTS(
 
   if (audioChunks.length === 0) {
     throw new Error('Doubao TTS: no audio data received');
+  }
+  if (!completed) {
+    throw new TTSInvalidResponseError('doubao-tts', 'Doubao TTS: incomplete synthesis response');
   }
 
   const totalLength = audioChunks.reduce((sum, c) => sum + c.length, 0);
@@ -1749,8 +1778,7 @@ async function generateDeepSeekTTS(
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (findFirstNonWhitespaceByte(bytes) === 0x7b) {
     // A JSON body on a 200 (a gateway's error envelope): never audio.
-    const snippet = new TextDecoder('utf-8').decode(bytes.subarray(0, 300));
-    log.warn(`DeepSeek TTS returned JSON instead of audio: ${snippet}`);
+    log.warn(`DeepSeek TTS returned JSON instead of audio (${bytes.byteLength} bytes)`);
     throw new TTSInvalidResponseError(
       'DeepSeek',
       'DeepSeek TTS returned a JSON response instead of audio.',
@@ -1758,4 +1786,65 @@ async function generateDeepSeekTTS(
   }
   const audio = finalizeDeepSeekWav(bytes);
   return { audio, format: 'wav' };
+}
+
+/**
+ * Olive: an OpenAI-shaped speech request, without a format to ask for. The
+ * answer is either the audio itself or `{ audioUrl, format }`, a short-lived
+ * link to it.
+ */
+async function generateOliveTTS(
+  config: TTSModelConfig,
+  text: string,
+  signal: AbortSignal,
+): Promise<TTSGenerationResult> {
+  const provider = TTS_PROVIDERS['olive-tts'];
+  const response = await ttsFetch(
+    config,
+    `${config.baseUrl || provider.defaultBaseUrl}/audio/speech`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify({
+        model: config.modelId || provider.defaultModelId,
+        input: text,
+        voice: config.voice || DEFAULT_TTS_VOICES['olive-tts'],
+      }),
+      signal,
+    },
+  );
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({ error: response.statusText }));
+    const options = { cause: { data: error } };
+    throwIfTtsRateLimited('Olive', response.status, response.headers?.get('retry-after'), options);
+    throw new Error(
+      `Olive TTS API error (${response.status}): ${error.error?.message || response.statusText}`,
+      options,
+    );
+  }
+  if (!response.headers.get('content-type')?.includes('application/json')) {
+    return await validateTTSAudioResponse(response, 'Olive');
+  }
+  const { audioUrl, format } = (await response.json()) as { audioUrl?: unknown; format?: unknown };
+  if (typeof audioUrl !== 'string' || !URL.canParse(audioUrl)) {
+    throw new TTSInvalidResponseError(
+      'Olive',
+      'Olive TTS returned neither audio nor a link to it.',
+    );
+  }
+  // The link is on another host: it gets no key, and the operator's address
+  // policy rather than the one of a configured endpoint.
+  const download = await ttsFetch(undefined, audioUrl, { signal });
+  if (!download.ok) {
+    await download.body?.cancel().catch(() => undefined);
+    throw new Error(`Olive TTS audio download failed (${download.status})`);
+  }
+  return await validateTTSAudioResponse(
+    download,
+    'Olive',
+    typeof format === 'string' ? format : undefined,
+  );
 }

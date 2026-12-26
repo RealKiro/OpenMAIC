@@ -27,6 +27,7 @@
  * - supportedLanguages: Languages supported by the provider (ASR only)
  */
 
+import { OLIVE_API_BASE_URL } from '@/lib/config/olive';
 import type {
   BuiltInTTSProviderId,
   TTSProviderId,
@@ -184,9 +185,8 @@ export function voiceAllowedByConfiguredCatalogue(
 
 /**
  * Whether a model can speak a voice: a catalogue voice that lists compatible
- * models (OpenAI's Marin and Cedar need gpt-4o-mini-tts) only on those; any
- * other voice (no such list, a clone, a user voice) on any model. Without a
- * model the provider's default model is meant.
+ * models only on those; any other voice (no such list, a clone, a user voice)
+ * on any model. Without a model the provider's default model is meant.
  */
 export function voiceServesModel(
   providerId: string,
@@ -206,36 +206,19 @@ export function voiceServesModel(
 export const TTS_PROVIDERS: Record<BuiltInTTSProviderId, TTSProviderConfig> = {
   'openai-tts': {
     id: 'openai-tts',
-    name: 'OpenAI TTS',
+    name: 'OpenAI-compatible TTS',
     requiresApiKey: true,
     defaultBaseUrl: 'https://api.openai.com/v1',
     endpointPath: '/audio/speech',
     icon: '/logos/openai.svg',
-    models: [
-      { id: 'gpt-4o-mini-tts', name: 'GPT-4o Mini TTS' },
-      { id: 'tts-1', name: 'TTS-1' },
-      { id: 'tts-1-hd', name: 'TTS-1 HD' },
-    ],
-    defaultModelId: 'gpt-4o-mini-tts',
+    // OpenAI retires its /audio/speech models on 2027-01-06 (#2502). The
+    // provider stays as the adapter for OpenAI-compatible endpoints, whose
+    // models the deployment declares. An endpoint referenced without a model
+    // keeps receiving the model it always received.
+    models: [],
+    defaultModelId: '',
+    fallbackModelId: 'gpt-4o-mini-tts',
     voices: [
-      // Recommended voices (best quality)
-      {
-        id: 'marin',
-        name: 'Marin',
-        language: 'en',
-        gender: 'neutral',
-        description: 'voiceMarin',
-        compatibleModels: ['gpt-4o-mini-tts'],
-      },
-      {
-        id: 'cedar',
-        name: 'Cedar',
-        language: 'en',
-        gender: 'neutral',
-        description: 'voiceCedar',
-        compatibleModels: ['gpt-4o-mini-tts'],
-      },
-      // Standard voices (alphabetical)
       {
         id: 'alloy',
         name: 'Alloy',
@@ -926,6 +909,25 @@ export const TTS_PROVIDERS: Record<BuiltInTTSProviderId, TTSProviderConfig> = {
     supportsSpeed: false,
   },
 
+  'olive-tts': {
+    id: 'olive-tts',
+    name: 'Olive',
+    requiresApiKey: true,
+    defaultBaseUrl: OLIVE_API_BASE_URL,
+    endpointPath: '/audio/speech',
+    icon: '/logos/olive.svg',
+    models: [{ id: 'olive-tts', name: 'Olive Speech' }],
+    defaultModelId: 'olive-tts',
+    voices: [
+      { id: 'teacher', name: '老师 (Teacher)', language: 'zh-CN' },
+      { id: 'lively', name: '活泼 (Lively)', language: 'zh-CN' },
+      { id: 'broadcast', name: '播报 (Broadcast)', language: 'zh-CN' },
+      { id: 'history', name: '历史 (History)', language: 'zh-CN' },
+    ],
+    supportedFormats: ['mp3', 'wav'],
+    supportsSpeed: false,
+  },
+
   'voxcpm-tts': {
     id: VOXCPM_TTS_PROVIDER_ID,
     name: 'VoxCPM2',
@@ -1050,6 +1052,11 @@ export const TTS_PROVIDERS: Record<BuiltInTTSProviderId, TTSProviderConfig> = {
     id: 'elevenlabs-tts',
     name: 'ElevenLabs TTS',
     requiresApiKey: true,
+    supportsAccountVoices: true,
+    accountVoiceCatalogueComplete: true,
+    configuredCatalogueExcludesSavedVoices: true,
+    allowUnverifiedDeploymentRosterVoices: true,
+    scopeVoiceRejectionsToSettings: true,
     defaultBaseUrl: 'https://api.elevenlabs.io/v1',
     endpointPath: '/text-to-speech',
     icon: '/logos/elevenlabs.svg',
@@ -1059,7 +1066,7 @@ export const TTS_PROVIDERS: Record<BuiltInTTSProviderId, TTSProviderConfig> = {
       { id: 'eleven_flash_v2', name: 'Flash v2' },
     ],
     defaultModelId: 'eleven_multilingual_v2',
-    // Free-tier-safe fallback set; account-specific/custom voices should come from /v2/voices dynamically later.
+    // Also available when the active service cannot list a personal voice catalogue.
     voices: [
       {
         id: 'EXAVITQu4vr4xnSDxMaL',
@@ -1723,13 +1730,14 @@ export const DEFAULT_TTS_VOICES: Record<BuiltInTTSProviderId, string> = {
   'minimax-tts': 'female-yujie',
   'xiaomi-tts': 'mimo_default',
   'deepseek-tts': 'stella',
+  'olive-tts': 'teacher',
   'google-tts': 'Kore',
   'lemonade-tts': 'af_heart',
   'browser-native-tts': 'default',
 };
 
 export const DEFAULT_TTS_MODELS: Record<BuiltInTTSProviderId, string> = {
-  'openai-tts': 'gpt-4o-mini-tts',
+  'openai-tts': '',
   'azure-tts': '',
   'glm-tts': 'glm-tts',
   'qwen-tts': 'qwen3-tts-flash',
@@ -1739,6 +1747,7 @@ export const DEFAULT_TTS_MODELS: Record<BuiltInTTSProviderId, string> = {
   'minimax-tts': 'speech-2.8-hd',
   'xiaomi-tts': 'mimo-v2.5-tts',
   'deepseek-tts': '',
+  'olive-tts': 'olive-tts',
   'google-tts': 'gemini-3.8-flash-lite-tts',
   'lemonade-tts': 'kokoro-v1',
   'browser-native-tts': '',

@@ -49,6 +49,8 @@
  *    through the markdown renderer and never through `dangerouslySetInnerHTML`.
  *    (Assistant TEXT is markdown; tool output is not.)
  */
+import { mayNameAPoolAsset } from '@/lib/media/media-placeholder';
+import { isPageInsert } from '@/lib/workbench/page-insert';
 import {
   AudioLines,
   Clapperboard,
@@ -68,6 +70,7 @@ import {
   Presentation,
   Scissors,
   Sparkles,
+  TriangleAlert,
   Users,
   Volume2,
   Wrench,
@@ -146,22 +149,6 @@ export function oneLine(value: string, max = 120): string {
   const cut = flat.slice(0, max);
   const lastSpace = cut.lastIndexOf(' ');
   return `${lastSpace > max * 0.5 ? cut.slice(0, lastSpace) : cut}…`;
-}
-
-/**
- * A failure, as a sentence. The tools do not all return prose — a real run can
- * produce a `generate_scene` whose entire error result is `"gateway 524: "`,
- * accurate and unreadable on its own. The prefix supplies the subject the tool
- * did not; the raw string is still verbatim in the raw-result disclosure.
- */
-function formatErrorLine(
-  subject: string,
-  raw: string | undefined,
-  separator: string,
-  max = 160,
-): string {
-  const message = oneLine(raw ?? '', max).replace(/[:：]\s*$/, '');
-  return message ? `${subject}${separator}${message}` : subject;
 }
 
 /** The learner-facing name of a page type. `procedural-skill` is "practice". */
@@ -271,7 +258,7 @@ function salientArg(args: Record<string, unknown>): string | undefined {
  * label with the title arriving four minutes later is exactly the "nothing is
  * happening" feeling the traces were added for.
  */
-const teachingToolLabels = {
+export const teachingToolLabels = {
   read_file: 'workbench.tool.label.readFile',
   write_file: 'workbench.tool.label.writeFile',
   list_files: 'workbench.tool.label.listFiles',
@@ -300,9 +287,12 @@ export function presentTool(
   const failed = isWorkbenchToolFailed(node);
   const extractionFailed = MATERIAL_TOOLS.has(name) && materialStatusFailed(d);
   const chips: ToolChip[] = [];
-  const localizedResult = node.toolResultCopyKey ? t(node.toolResultCopyKey) : node.toolResultText;
-  const errorLine = (subject: string, _raw?: string) =>
-    formatErrorLine(subject, localizedResult, t('workbench.tool.errorSeparator'));
+  // A failure in the reader's language. What the tool returned is written for
+  // the model: it is in the opened card, never in the sentence.
+  const errorLine = (subject: string) =>
+    node.toolResultCopyKey
+      ? `${subject}${t('workbench.tool.errorSeparator')}${t(node.toolResultCopyKey)}`
+      : subject;
 
   const teachingLabel = teachingToolLabels[name as keyof typeof teachingToolLabels];
   if (teachingLabel)
@@ -324,7 +314,24 @@ export function presentTool(
     // Material operations are intentionally one quiet, non-expandable row.
     // Their wire payload is full of internal mat_* ids and model-facing
     // guidance; the user only needs the operation and its state.
-    case 'list_materials':
+    case 'list_materials': {
+      if (Array.isArray(d.materials) && !failed) {
+        // The files themselves, not the pictures and frames taken out of them.
+        // A conversation lists those after all files, so a page with one has the
+        // last file. The knowledge base lists everything by date.
+        const files = d.materials.filter((item) => !asRecord(item).derivedFrom).length;
+        const morePages = !!str(d.nextBefore);
+        const moreFiles = morePages && (d.scope === 'library' || files === d.materials.length);
+        const count = moreFiles ? `${files}+` : files;
+        if (files > 0 || (!args.before && !morePages)) {
+          chips.push({
+            label: t(
+              count === 1 ? 'workbench.tool.chip.material' : 'workbench.tool.chip.materials',
+              { count },
+            ),
+          });
+        }
+      }
       return {
         icon: FileSearch,
         label: t('workbench.tool.label.listMaterials'),
@@ -332,6 +339,7 @@ export function presentTool(
         hidePayload: true,
         ...(failed ? { errorText: t('workbench.tool.error.listMaterials') } : {}),
       };
+    }
 
     case 'extract_material': {
       // Whether THIS call started it, from the tool's own `started`: a source
@@ -463,6 +471,14 @@ export function presentTool(
       };
 
     case 'read_material':
+      if (mayNameAPoolAsset(str(args.materialId)))
+        return {
+          icon: ImageIcon,
+          label: t('workbench.tool.label.viewImage'),
+          chips,
+          hidePayload: true,
+          ...(failed ? { errorText: t('workbench.tool.error.viewImage') } : {}),
+        };
       return {
         icon: BookOpen,
         label: t('workbench.tool.label.readMaterial'),
@@ -513,10 +529,8 @@ export function presentTool(
         icon: Scissors,
         label: t('workbench.tool.label.clipAudio'),
         chips,
-        hidePayload: true,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.clipAudio'), node.toolResultText) }
-          : {}),
+        hidePayload: !failed,
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.clipAudio')) } : {}),
       };
     }
 
@@ -526,10 +540,8 @@ export function presentTool(
         label: t('workbench.tool.label.registerVoice'),
         subject: str(d.name) ?? str(args.name),
         chips,
-        hidePayload: true,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.registerVoice'), node.toolResultText) }
-          : {}),
+        hidePayload: !failed,
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.registerVoice')) } : {}),
       };
 
     case 'list_voices':
@@ -537,10 +549,8 @@ export function presentTool(
         icon: AudioLines,
         label: t('workbench.tool.label.listVoices'),
         chips,
-        hidePayload: true,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.listVoices'), node.toolResultText) }
-          : {}),
+        hidePayload: !failed,
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.listVoices')) } : {}),
       };
 
     // ── Page media ───────────────────────────────────────────────────────────
@@ -551,9 +561,7 @@ export function presentTool(
         label: t('workbench.tool.label.generateImage'),
         subject: str(args.prompt),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.generateImage'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.generateImage')) } : {}),
       };
 
     case 'generate_video':
@@ -562,9 +570,7 @@ export function presentTool(
         label: t('workbench.tool.label.generateVideo'),
         subject: str(args.prompt),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.generateVideo'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.generateVideo')) } : {}),
       };
 
     // Its one argument is a material id, nothing a person reads.
@@ -573,10 +579,8 @@ export function presentTool(
         icon: Presentation,
         label: t('workbench.tool.label.importPptx'),
         chips,
-        hidePayload: true,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.importPptx'), node.toolResultText) }
-          : {}),
+        hidePayload: !failed,
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.importPptx')) } : {}),
       };
 
     // ── The web ──────────────────────────────────────────────────────────────
@@ -590,9 +594,7 @@ export function presentTool(
         label: t('workbench.tool.label.webSearch'),
         subject: str(d.query) ?? str(args.query),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.webSearch'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.webSearch')) } : {}),
       };
     }
 
@@ -613,9 +615,7 @@ export function presentTool(
         label: t('workbench.tool.label.fetchUrl'),
         subject: str(args.url),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.fetchUrl'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.fetchUrl')) } : {}),
       };
     }
 
@@ -632,9 +632,7 @@ export function presentTool(
           label: t('workbench.tool.label.readFile'),
           subject: salientArg(args),
           chips,
-          ...(failed
-            ? { errorText: errorLine(t('workbench.tool.error.readFile'), node.toolResultText) }
-            : {}),
+          ...(failed ? { errorText: errorLine(t('workbench.tool.error.readFile')) } : {}),
         };
       }
       return {
@@ -670,9 +668,7 @@ export function presentTool(
         ...(!failed && node.toolState === 'done'
           ? { expandedResultText: str(d.content) ?? str(args.instructions) }
           : {}),
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.createSkill'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.createSkill')) } : {}),
       };
     }
 
@@ -682,9 +678,7 @@ export function presentTool(
         label: t('workbench.tool.label.readSkill'),
         subject: str(d.title) ?? (str(d.name) ? `/${str(d.name)}` : str(args.skillId)),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.readSkill'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.readSkill')) } : {}),
       };
     }
 
@@ -703,9 +697,7 @@ export function presentTool(
           .filter(Boolean)
           .join(' · '),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.patchSkill'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.patchSkill')) } : {}),
       };
     }
 
@@ -738,8 +730,38 @@ export function presentTool(
         ...(failed
           ? {
               errorText: recovery
-                ? `${errorLine(t('workbench.tool.error.historyRead'), node.toolResultText)}${t('workbench.tool.recoverySeparator')}${recovery}`
-                : errorLine(t('workbench.tool.error.historyRead'), node.toolResultText),
+                ? `${errorLine(t('workbench.tool.error.historyRead'))}${t('workbench.tool.recoverySeparator')}${recovery}`
+                : errorLine(t('workbench.tool.error.historyRead')),
+            }
+          : {}),
+      };
+    }
+
+    case 'read_project':
+    case 'write_project':
+    case 'edit_project_file':
+    case 'check_project': {
+      const labels = {
+        read_project: t('workbench.tool.label.readProject'),
+        write_project: t('workbench.tool.label.writeProject'),
+        edit_project_file: t('workbench.tool.label.editProjectFile'),
+        check_project: t('workbench.tool.label.checkProject'),
+      };
+      const order = num(args.order);
+      if (order) chips.push({ label: t('workbench.tool.chip.pageOrder', { order }) });
+      return {
+        icon: name === 'check_project' ? Wrench : name === 'read_project' ? BookOpen : Pencil,
+        label: labels[name],
+        subject: plan.find((page) => page.order === order)?.title,
+        chips,
+        hidePayload: true,
+        ...(failed
+          ? {
+              errorText: t(
+                d.error === 'PROJECT_SANDBOX_BUSY'
+                  ? 'workbench.tool.error.projectBusy'
+                  : 'workbench.tool.error.project',
+              ),
             }
           : {}),
       };
@@ -747,6 +769,7 @@ export function presentTool(
 
     // ── The plan ─────────────────────────────────────────────────────────────
     // ── One page ─────────────────────────────────────────────────────────────
+    case 'publish_project':
     case 'generate_scene': {
       const order = num(d.order) ?? num(args.order);
       // The settled page brief is an explicit tool argument now (no planned
@@ -759,7 +782,9 @@ export function presentTool(
         (typeof args.type === 'string'
           ? { order: order ?? 0, title: title ?? '', type: args.type }
           : undefined);
-      if (planned) chips.push({ label: pageTypeLabel(planned.type, planned.widgetType, t) });
+      if (name === 'publish_project') {
+        chips.push({ label: t('workbench.tool.pageType.project') });
+      } else if (planned) chips.push({ label: pageTypeLabel(planned.type, planned.widgetType, t) });
       if (str(args.instruction)) {
         chips.push({ label: t('workbench.tool.chip.reviseAsDirected'), tone: 'accent' });
       }
@@ -770,12 +795,12 @@ export function presentTool(
           : t('workbench.tool.label.generateScene'),
         subject: title,
         detail: str(args.instruction),
+        ...(name === 'publish_project' ? { hidePayload: true } : {}),
         chips,
         ...(failed
           ? {
               errorText: errorLine(
                 t('workbench.tool.error.generateScene', { order: order ?? '?' }),
-                node.toolResultText,
               ),
             }
           : {}),
@@ -795,7 +820,7 @@ export function presentTool(
         chips,
         ...(failed
           ? {
-              errorText: errorLine(t('workbench.tool.error.duplicateScene'), node.toolResultText),
+              errorText: errorLine(t('workbench.tool.error.duplicateScene')),
             }
           : {}),
       };
@@ -829,7 +854,7 @@ export function presentTool(
         chips,
         ...(failed
           ? {
-              errorText: errorLine(t('workbench.tool.error.generateActions'), node.toolResultText),
+              errorText: errorLine(t('workbench.tool.error.generateActions')),
             }
           : {}),
       };
@@ -873,7 +898,7 @@ export function presentTool(
               errorText:
                 d.provider === null
                   ? t('workbench.tool.error.noTtsProvider')
-                  : errorLine(t('workbench.tool.error.generateTts'), node.toolResultText),
+                  : errorLine(t('workbench.tool.error.generateTts')),
             }
           : {}),
       };
@@ -891,9 +916,7 @@ export function presentTool(
         label: t('workbench.tool.label.previewScene'),
         subject: order !== undefined ? plan.find((p) => p.order === order)?.title : undefined,
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.previewScene'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.previewScene')) } : {}),
       };
     }
 
@@ -920,9 +943,7 @@ export function presentTool(
         label: t('workbench.tool.label.readCourse'),
         subject,
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.readCourse'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.readCourse')) } : {}),
       };
     }
 
@@ -937,9 +958,7 @@ export function presentTool(
         label: t('workbench.tool.label.patchCourse'),
         subject: str(d.intent) ?? str(args.intent),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.patchCourse'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.patchCourse')) } : {}),
       };
     }
 
@@ -957,21 +976,56 @@ export function presentTool(
         label: t('workbench.tool.label.grepCourse'),
         subject: str(d.query) ?? str(args.query),
         chips,
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.grepCourse')) } : {}),
+      };
+    }
+
+    case 'list_course_issues': {
+      const total = num(d.total);
+      if (total !== undefined) {
+        chips.push({ label: t('workbench.tool.chip.results', { count: total }), tone: 'accent' });
+      }
+      if (d.truncated) chips.push({ label: t('workbench.tool.chip.truncated'), tone: 'warn' });
+      return {
+        icon: TriangleAlert,
+        label: t('workbench.tool.label.listCourseIssues'),
+        chips,
         ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.grepCourse'), node.toolResultText) }
+          ? {
+              errorText: errorLine(t('workbench.tool.error.listCourseIssues')),
+            }
           : {}),
       };
     }
 
     case 'edit_deck': {
+      // A page the agent writes itself reads like any other page being made.
+      if (isPageInsert({ toolName: 'edit_deck', toolArgs: args })) {
+        const order = num(d.order) ?? num(args.atOrder);
+        const type = str(d.type) ?? str(args.type);
+        if (type) chips.push({ label: pageTypeLabel(type, undefined, t) });
+        return {
+          icon: Layers,
+          label: order
+            ? t('workbench.tool.label.generateSceneOrder', { order })
+            : t('workbench.tool.label.generateScene'),
+          subject: str(d.title) ?? str(args.title),
+          chips,
+          ...(failed
+            ? {
+                errorText: errorLine(
+                  t('workbench.tool.error.generateScene', { order: order ?? '?' }),
+                ),
+              }
+            : {}),
+        };
+      }
       return {
         icon: Pencil,
         label: t('workbench.tool.label.editDeck'),
         subject: str(args.op) ?? str(d.op),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.editPage'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.editPage')) } : {}),
       };
     }
 
@@ -995,9 +1049,7 @@ export function presentTool(
         icon: FileSearch,
         label: t('workbench.tool.label.listScenes'),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.listScenes'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.listScenes')) } : {}),
       };
     }
 
@@ -1022,9 +1074,7 @@ export function presentTool(
         subject: question ? oneLine(question, 90) : undefined,
         chips,
         hidePayload: true,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.askUser'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.askUser')) } : {}),
       };
     }
 
@@ -1058,9 +1108,7 @@ export function presentTool(
             ? oneLine(names.join(t('workbench.tool.listSeparator')), 90)
             : undefined,
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.roster'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.roster')) } : {}),
       };
     }
 
@@ -1071,9 +1119,7 @@ export function presentTool(
         label: t('workbench.tool.label.createFolder'),
         subject: str(d.name) ?? str(args.name),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.createFolder'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.createFolder')) } : {}),
       };
 
     case 'move_to_folder':
@@ -1084,9 +1130,7 @@ export function presentTool(
         icon: FolderInput,
         label: t('workbench.tool.label.moveToFolder'),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.moveToFolder'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.moveToFolder')) } : {}),
       };
 
     case 'list_folder_stages': {
@@ -1107,10 +1151,7 @@ export function presentTool(
         chips,
         ...(failed
           ? {
-              errorText: errorLine(
-                t('workbench.tool.error.listFolderCourses'),
-                node.toolResultText,
-              ),
+              errorText: errorLine(t('workbench.tool.error.listFolderCourses')),
             }
           : {}),
       };
@@ -1124,9 +1165,7 @@ export function presentTool(
         label: t('workbench.tool.label.createStage'),
         subject: stageTitle(d, args),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.createStage'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.createStage')) } : {}),
       };
 
     case 'rename_stage':
@@ -1138,9 +1177,7 @@ export function presentTool(
         label: t('workbench.tool.label.renameStage'),
         subject: str(d.title) ?? str(args.name),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.renameStage'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.renameStage')) } : {}),
       };
 
     case 'read_stage_outline': {
@@ -1159,7 +1196,7 @@ export function presentTool(
         chips,
         ...(failed
           ? {
-              errorText: errorLine(t('workbench.tool.error.readStageOutline'), node.toolResultText),
+              errorText: errorLine(t('workbench.tool.error.readStageOutline')),
             }
           : {}),
       };
@@ -1176,9 +1213,7 @@ export function presentTool(
         label: name,
         subject: salientArg(args),
         chips,
-        ...(failed
-          ? { errorText: errorLine(t('workbench.tool.error.generic'), node.toolResultText) }
-          : {}),
+        ...(failed ? { errorText: errorLine(t('workbench.tool.error.generic')) } : {}),
       };
   }
 }

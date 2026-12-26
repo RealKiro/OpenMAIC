@@ -27,7 +27,8 @@ test('selects a panned/zoomed whiteboard element, sends its identity, and retain
     if (path.includes('/chat') || path.includes('/generate') || path.includes('/tts'))
       return route.abort();
     // The model settings are the fixture's (a course model is set up).
-    if (path.startsWith('/api/model-config')) return route.fallback();
+    if (path.startsWith('/api/model-config') || path.startsWith('/api/v1/model-settings'))
+      return route.fallback();
     if (path === '/api/comfyui-workflows') return route.fulfill({ json: { workflows: [] } });
     await route.continue();
   });
@@ -58,7 +59,7 @@ test('selects a panned/zoomed whiteboard element, sends its identity, and retain
   await classroom.goto(stageId);
   await classroom.waitForLoaded();
   await page.getByTitle('Open Whiteboard', { exact: true }).click();
-  const fact = page.locator('[id="screen-element-board-fact"] > div').first();
+  const fact = page.locator('[id="screen-element-board-fact"] .base-element-text').first();
   await expect(fact).toBeVisible();
   await fact.hover();
   await page.mouse.wheel(0, -150);

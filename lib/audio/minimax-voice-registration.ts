@@ -2,16 +2,13 @@ import { randomUUID } from 'node:crypto';
 
 import { MINIMAX_CLONE_VOICE_PREFIX } from '@/lib/audio/constants';
 import { minimaxEndpoint, minimaxStatusCode } from '@/lib/audio/minimax';
+import { voiceHttpError, VoiceRefusedError } from '@/lib/audio/provider-error';
 import type { AccountVoice } from '@/lib/audio/types';
 import type {
   VoiceRegistrationAdapter,
   VoiceRegistrationConfig,
 } from '@/lib/audio/voice-registration';
-import {
-  voiceRegistrationConfigKey,
-  voiceRegistrationKey,
-  waitForVoiceRegistration,
-} from '@/lib/audio/voice-registration-cache';
+import { personalVoiceRegistrations } from '@/lib/audio/voice-registration-cache';
 import {
   MINIMAX_MIN_REFERENCE_DURATION_SECONDS,
   validateReferenceAudio,
@@ -34,11 +31,18 @@ interface MiniMaxResponse {
   voice_generation?: MiniMaxVoice[] | null;
 }
 
-const voiceErrorHints: Record<number, string> = {
-  1004: 'Check the API key and regional endpoint.',
-  2038: 'Voice cloning requires MiniMax account verification.',
-  2051: 'Use a clearer reference recording.',
-  2052: 'The MiniMax account has no free voice slots.',
+/** The refusals the user can do something about, by MiniMax's status code. */
+const voiceRefusals: Record<number, { code: string; hint?: string }> = {
+  1002: { code: 'RATE_LIMITED' },
+  1004: { code: 'PROVIDER_AUTH_FAILED', hint: 'Check the API key and regional endpoint.' },
+  1008: { code: 'PROVIDER_QUOTA_EXHAUSTED' },
+  2038: {
+    code: 'VOICE_ACCOUNT_UNVERIFIED',
+    hint: 'Voice cloning requires MiniMax account verification.',
+  },
+  2051: { code: 'VOICE_SAMPLE_UNCLEAR', hint: 'Use a clearer reference recording.' },
+  2052: { code: 'VOICE_ACCOUNT_FULL', hint: 'The MiniMax account has no free voice slots.' },
+  2056: { code: 'PROVIDER_QUOTA_EXHAUSTED' },
 };
 
 async function post(
@@ -77,10 +81,12 @@ async function post(
   }
   const code = minimaxStatusCode(data?.base_resp?.status_code);
   if (code !== undefined && code !== 0) {
-    const hint = voiceErrorHints[code];
-    throw new Error(`MiniMax ${path} failed (code ${code}).${hint ? ` ${hint}` : ''}`);
+    const refusal = voiceRefusals[code];
+    const hint = refusal?.hint ? ` ${refusal.hint}` : '';
+    const message = `MiniMax ${path} failed (code ${code}).${hint}`;
+    throw refusal ? new VoiceRefusedError(refusal.code, message) : new Error(message);
   }
-  if (!res.ok) throw new Error(`MiniMax ${path} failed (HTTP ${res.status})`);
+  if (!res.ok) throw voiceHttpError(res.status, `MiniMax ${path} failed (HTTP ${res.status})`);
   if (!data || code !== 0) throw new Error(`Invalid MiniMax ${path} response`);
   return data;
 }
@@ -132,18 +138,15 @@ async function createVoice(
   );
   const check = result.input_sensitive;
   if (typeof check === 'object' ? check?.type : check) {
-    throw new Error('MiniMax rejected the reference sample during its content check');
+    throw new VoiceRefusedError(
+      'VOICE_SAMPLE_REJECTED',
+      'MiniMax rejected the reference sample during its content check',
+    );
   }
   return voiceId;
 }
 
-interface PendingRegistration {
-  controller: AbortController;
-  promise: Promise<string>;
-  waiters: number;
-}
-
-const inFlight = new Map<string, PendingRegistration>();
+const registerOnce = personalVoiceRegistrations();
 
 export const minimaxVoiceRegistrationAdapter: VoiceRegistrationAdapter = {
   minReferenceDurationSeconds: MINIMAX_MIN_REFERENCE_DURATION_SECONDS,
@@ -162,36 +165,9 @@ export const minimaxVoiceRegistrationAdapter: VoiceRegistrationAdapter = {
     signal?.throwIfAborted();
     const audio = Buffer.from(params.referenceAudioBase64, 'base64');
     validateReferenceAudio(audio, MINIMAX_MIN_REFERENCE_DURATION_SECONDS);
-    // A shared account spans owners. Each managed registration creates its own voice.
-    if (cfg.managed) return createVoice(cfg, audio, signal);
-    const key = voiceRegistrationKey(voiceRegistrationConfigKey(cfg), params.voiceId, audio);
-    let pending = inFlight.get(key);
-    if (!pending) {
-      const controller = new AbortController();
-      const registrationSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
-      const promise = createVoice(cfg, audio, registrationSignal).finally(() => {
-        if (inFlight.get(key)?.controller === controller) inFlight.delete(key);
-      });
-      pending = { controller, promise, waiters: 0 };
-      inFlight.set(key, pending);
-    }
-    pending.waiters++;
-    if (!signal) return pending.promise;
-
-    const leave = () => {
-      pending.waiters--;
-      if (pending.waiters === 0 && inFlight.get(key) === pending) {
-        // An immediate retry must start a fresh upload, even if this one settles late.
-        inFlight.delete(key);
-        pending.controller.abort(signal.reason);
-      }
-    };
-    signal.addEventListener('abort', leave, { once: true });
-    try {
-      return await waitForVoiceRegistration(pending.promise, signal);
-    } finally {
-      signal.removeEventListener('abort', leave);
-    }
+    return registerOnce(cfg, params.voiceId, audio, signal, (registrationSignal) =>
+      createVoice(cfg, audio, registrationSignal),
+    );
   },
   async listVoices(cfg, signal) {
     requirePersonalAccount(cfg);

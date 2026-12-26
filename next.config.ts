@@ -1,18 +1,23 @@
 import type { NextConfig } from 'next';
 import { PHASE_PRODUCTION_BUILD } from 'next/constants';
 
+import { extendNextConfig } from './host/next';
+
 const nextConfig: NextConfig = {
   // Keep Next dev from creating or rewriting repository agent instructions.
   agentRules: false,
   output: 'standalone',
+  // The browser's OAuth callback carries a single-use code and state in its query.
+  logging: { incomingRequests: { ignore: [/^\/auth\/callback(?:[/?]|$)/] } },
   env: {
     INTERACTIVE_ASSET_BASE_URL:
       process.env.INTERACTIVE_ASSET_BASE_URL?.trim() || '/vendor/interactive',
   },
   outputFileTracingIncludes: {
     '/*': [
-      'skills/pbl/pbl-explanation/SKILL.md',
-      'lib/server/agent-runtime/import-pptx-worker.mjs',
+      'skills/pbl/*/SKILL.md',
+      // Started as a process of its own, so nothing imports it.
+      'lib/document/local-parser/dist/process.mjs',
       'skills/openmaic/**',
       'skills/agent-runtime/**',
       'skills/classroom/**',
@@ -26,8 +31,7 @@ const nextConfig: NextConfig = {
       // 1.2.4, 0.35.4 direct -> libvips 1.3.3); tracing picked the wrong one
       // and the runtime dlopen of sharp 0.35.4 failed with
       // "libvips-cpp.so.8.18.6: No such file or directory" on self-hosted
-      // Docker (Alpine/musl) deployments. Force-include every sharp-libvips
-      // native lib dir.
+      // Docker deployments. Force-include every sharp-libvips native lib dir.
       'node_modules/.pnpm/@img+sharp-libvips-*/node_modules/@img/sharp-libvips-*/lib/**',
     ],
   },
@@ -74,6 +78,10 @@ const nextConfig: NextConfig = {
   ],
   experimental: {
     proxyClientMaxBodySize: '200mb',
+    // Loading every route at the start blocks the process, on a slow disk for
+    // longer than the 10 s a database connection has to open. A route loads
+    // with its first request instead.
+    preloadEntriesOnStart: false,
   },
   async headers() {
     const extraAncestors = process.env.ALLOWED_FRAME_ANCESTORS?.trim();
@@ -86,6 +94,12 @@ const nextConfig: NextConfig = {
           { key: 'Access-Control-Allow-Origin', value: '*' },
           { key: 'Cache-Control', value: 'public, max-age=31536000, immutable' },
         ],
+      },
+      {
+        // The papercraft player is our own file and is edited in place, unlike
+        // the pinned libraries next to it. The later rule wins.
+        source: '/vendor/interactive/popbook@1.0.0/:path*',
+        headers: [{ key: 'Cache-Control', value: 'no-cache' }],
       },
       {
         source: '/(.*)',
@@ -136,5 +150,5 @@ export default function config(phase: string): NextConfig {
         'ask them to make this change.',
     );
   }
-  return nextConfig;
+  return extendNextConfig(nextConfig);
 }

@@ -10,7 +10,6 @@ import { getSlot } from '@/lib/config/model-slots';
 import { apiError } from '@/lib/server/api-response';
 import { InvalidOwnerCredentialError } from '@/lib/server/identity/resolve';
 import { invalidOwnerCredentialResponse } from '@/lib/server/identity/with-owner';
-import type { OwnerAuthRequest } from '@/lib/server/identity/types';
 import type { ResolvedModel } from '@/lib/server/resolve-model';
 import type { ProviderId } from '@/lib/types/provider';
 
@@ -22,14 +21,14 @@ import {
   type MediaSlot,
 } from './media';
 import { SlotResolutionError } from './resolve-slot';
-import { requestWorkspaceId, savedProviderTarget } from './runtime';
+import { savedProviderTarget } from './runtime';
 
 const PROVIDER_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 /**
  * The saved provider a request names (`provider`, with an optional `model`),
- * as a model reference; undefined when it names none (the request then uses
- * the older fields). Throws SavedProviderError for a malformed id.
+ * as a model reference. Returns undefined when absent and throws
+ * SavedProviderError for a malformed id.
  */
 export function savedProviderRef(provider: unknown, model?: unknown): string | undefined {
   if (provider === undefined || provider === null || provider === '') return undefined;
@@ -49,24 +48,20 @@ export class SavedProviderError extends Error {
 
 /** A language model for a saved chat provider, as the calls would build it. */
 export async function savedLanguageModel(
-  req: OwnerAuthRequest,
+  workspaceId: string | null,
   ref: string,
 ): Promise<ResolvedModel> {
-  const target = await savedProviderTarget(ref, 'chat', await requestWorkspaceId(req));
+  const target = await savedProviderTarget(ref, 'chat', workspaceId);
   return languageModelFor(target);
 }
 
 /** The connection for a saved media, search or document provider. */
 export async function savedMediaConnection(
-  req: OwnerAuthRequest,
+  workspaceId: string | null,
   slot: MediaSlot,
   ref: string,
 ): Promise<MediaConnection> {
-  const target = await savedProviderTarget(
-    ref,
-    getSlot(slot).capability,
-    await requestWorkspaceId(req),
-  );
+  const target = await savedProviderTarget(ref, getSlot(slot).capability, workspaceId);
   return mediaConnectionFor(slot, target);
 }
 
@@ -90,15 +85,16 @@ export function savedProviderResponse(error: unknown, what: string): Response | 
  * workspace's to edit).
  */
 export async function savedChatEndpoint(
-  req: OwnerAuthRequest,
+  workspaceId: string | null,
   providerId: string,
-): Promise<{ baseUrl?: string; apiKey: string }> {
-  const target = await savedProviderTarget(providerId, 'chat', await requestWorkspaceId(req), {
+): Promise<{ registryId: string; baseUrl?: string; apiKey: string }> {
+  const target = await savedProviderTarget(providerId, 'chat', workspaceId, {
     workspaceOnly: true,
     providerOnly: true,
   });
   const registered = getProvider(target.registryId as ProviderId);
   return {
+    registryId: target.registryId,
     baseUrl: target.baseUrl ?? registered?.defaultBaseUrl,
     apiKey: target.apiKey ?? '',
   };

@@ -2,16 +2,13 @@ import { Type } from 'typebox';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 
 import { resolveOwnedAsset } from '@/lib/persistence/resolve-server-asset';
+import type { InteractiveLibraryFileReader } from '@/lib/server/interactive-library-files';
 import { proxyFetch } from '@/lib/server/proxy-fetch';
 import { resolveRenderServiceUrl } from '@/lib/server/render-service';
 import type { Scene } from '@/lib/types/stage';
 import type { CourseStore } from './course-tools';
-import { COURSE_STAGE_ID_DESCRIPTION } from './course-stage';
-import {
-  prepareScenePreview,
-  type InteractiveLibraryFileReader,
-  type PreviewAssetResolution,
-} from './scene-preview-content';
+import { COURSE_STAGE_ID_DESCRIPTION, DELETED_COURSE_MESSAGE } from './course-stage';
+import { prepareScenePreview, type PreviewAssetResolution } from './scene-preview-content';
 
 const Params = Type.Object({
   stageId: Type.String({ description: COURSE_STAGE_ID_DESCRIPTION }),
@@ -58,6 +55,14 @@ export interface ScenePreviewDeps {
   readLibraryFile?: InteractiveLibraryFileReader;
   /** One deadline for preparing and rendering the page; tests shorten it. */
   timeoutMs?: number;
+  /**
+   * Whether the active driver model accepts tool-result images
+   * (`includeToolImages === true` in `stream-fn.ts`). When explicitly false,
+   * `render_scene_preview` is omitted so text-only models never spend turns
+   * rendering PNGs whose image bytes transport omits. Defaults to true for
+   * direct callers.
+   */
+  supportsVision?: boolean;
 }
 
 /** Wall-clock budget for one preview: preparing the page and rendering it. */
@@ -137,7 +142,12 @@ function pageList(scenes: readonly Scene[]): string {
     .join(', ');
 }
 
+export function renderScenePreviewPromptBlock(): string {
+  return 'Use render_scene_preview selectively to inspect a persisted page.';
+}
+
 export function buildScenePreviewTools(deps: ScenePreviewDeps): AgentTool<never, never>[] {
+  if (deps.supportsVision === false) return [];
   const service = deps.renderService ?? resolveRenderServiceUrl();
   if ('error' in service) return [];
   return [
@@ -151,6 +161,7 @@ export function buildScenePreviewTools(deps: ScenePreviewDeps): AgentTool<never,
         if (signal?.aborted) return failure(params.sceneId, 'operation aborted');
         const access = await deps.stageAccess(params.stageId);
         if (signal?.aborted) return failure(params.sceneId, 'operation aborted');
+        if (access.kind === 'tombstoned') return failure(params.sceneId, DELETED_COURSE_MESSAGE);
         if (access.kind !== 'owned') {
           return failure(params.sceneId, 'course not found or not owned by this session user');
         }

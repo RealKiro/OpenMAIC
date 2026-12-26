@@ -663,12 +663,15 @@ export function createNativeSkillReadTool(
   onActivate: (skill: LoadedSkill) => void,
 ): AgentTool<typeof NativeReadParams, unknown> {
   const assertAllowed = async (path: string, skills: readonly LoadedSkill[]): Promise<string> => {
-    const roots = skills.map((skill) => dirname(skill.filePath));
+    const roots = skills
+      .filter((skill) => skill.source === 'builtin')
+      .map((skill) => dirname(skill.filePath));
     const canonical = await realpath(path);
     for (const root of roots) {
       const canonicalRoot = await realpath(root);
       const child = relative(canonicalRoot, canonical);
-      if (child === '' || (!child.startsWith('..') && !isAbsolute(child))) return canonical;
+      if (child === '' || (child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child)))
+        return canonical;
     }
     throw new Error('read is limited to installed skill resources');
   };
@@ -709,7 +712,7 @@ export function createNativeSkillReadTool(
       }
       const canonical = await assertAllowed(resolve(skillsDir, params.path), skills);
       await access(canonical, constants.R_OK);
-      const text = await readFile(canonical, 'utf8');
+      const text = await readFile(/* turbopackIgnore: true */ canonical, 'utf8');
       const lines = text.split(/\r?\n/);
       const offset = Math.max(1, Math.floor(params.offset ?? 1));
       const limit = Math.max(1, Math.floor(params.limit ?? NATIVE_READ_DEFAULT_LINE_LIMIT));
@@ -962,4 +965,21 @@ export function checkScenesAgainstSkill(
     scenes.map(sceneAsCheckable),
     Object.keys(checkable).length > 0 ? checkable : null,
   );
+}
+
+/**
+ * The same check as the agent and the checkpoint see it, for every tool that
+ * saves a page. The text is empty when there is nothing to report.
+ */
+export function skillConstraintCheck(
+  skill: Pick<LoadedSkill, 'id' | 'constraints'> | null,
+  scenes: readonly CheckableScene[],
+): { text: string; details: { skill?: string; skillViolations?: string[] } } {
+  if (!skill) return { text: '', details: {} };
+  const skillViolations = checkScenesAgainstSkill(scenes, skill.constraints);
+  if (skillViolations.length === 0) return { text: '', details: { skill: skill.id } };
+  return {
+    text: ` SKILL CONSTRAINT CHECK against "${skill.id}": ${skillViolations.join('; ')}.`,
+    details: { skill: skill.id, skillViolations },
+  };
 }

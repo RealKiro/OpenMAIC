@@ -1,7 +1,7 @@
 import type { ConfiguredTTSVoice } from '@/lib/audio/types';
 /**
  * The model settings a workspace sees and edits (RFC #1701, tracked in #1725,
- * P2). This is the service behind `/api/model-config`: it reads the slot tree
+ * P2). This is the service behind `/v1/model-settings`: it reads the slot tree
  * with each slot's effective model, where it comes from (a server default,
  * the workspace's own choice, a lock, or a parent it follows) and whether it
  * is locked, and applies changes to the workspace layer. A slot in a locked
@@ -16,11 +16,7 @@ import type { ConfiguredTTSVoice } from '@/lib/audio/types';
 import type { WebFetchProviderInfo } from '@/lib/web-fetch/types';
 import { DEFAULT_WEB_FETCH_PROVIDER, webFetchProviderMetadata } from '@/lib/web-fetch/registry';
 import { getVoiceRegistrationAdapter } from '@/lib/audio/voice-registration';
-import {
-  deploymentAuthorizedModels,
-  ModelAuthorizationError,
-  usesServerCredentials,
-} from './model-authorization';
+import { ModelAuthorizationError, providerModelAllowlist } from './model-authorization';
 import { createHash, timingSafeEqual } from 'node:crypto';
 
 import { z } from 'zod';
@@ -33,6 +29,7 @@ import {
   type SlotId,
 } from '@/lib/config/model-slots';
 import {
+  OPENAI_COMPATIBLE_IMAGE_PRESET_ID,
   PROVIDER_PRESETS,
   catalogueModel,
   getProviderPreset,
@@ -42,13 +39,20 @@ import {
   type CatalogueModel,
   type ProviderPreset,
 } from '@/lib/config/provider-presets';
-import { validateClientBaseUrl } from '@/lib/server/ssrf-guard';
+import { validateClientBaseUrl, validatePublicUrlForSSRF } from '@/lib/server/ssrf-guard';
 import {
   presetOfficialRegionalEndpoint,
   presetRegionalEndpointTemplate,
 } from '@/lib/config/official-endpoints';
 
-import { acceptsWorkspaceToolBaseUrl, isForceDisabled, isLocalEndpoint } from './media';
+import {
+  acceptsWorkspaceToolBaseUrl,
+  isForceDisabled,
+  isLocalEndpoint,
+  isWorkspaceCustomImagePreset,
+} from './media';
+import { serverLanguageModelAdapter } from './server-adapters';
+import { isPersonalInstallationOwner, type OwnerPrincipal } from '@/lib/server/identity';
 import {
   checkModelConfigShape,
   parseModelRef,
@@ -80,6 +84,7 @@ import {
 type Provider = NonNullable<ModelConfigFile['providers']>[string];
 
 export interface ProviderView {
+  name?: string;
   id: string;
   preset: string;
   /**
@@ -91,6 +96,8 @@ export interface ProviderView {
   presetKind: ProviderPreset['kind'];
   /** Where it is declared: deployment providers are read-only. */
   source: 'deployment' | 'workspace';
+  /** Where the personal owner can read the account catalogue, independently of these settings. */
+  accountModelsUrl?: string;
   baseUrl?: string;
   models?: string[];
   /**
@@ -99,6 +106,11 @@ export interface ProviderView {
    * only for models the catalogue does not describe.
    */
   modelContextWindows?: Record<string, number>;
+  /**
+   * Opt-in vision flags the provider declares per chat model (ids from `models`).
+   * Catalogue metadata still wins when the catalogue knows the model.
+   */
+  modelVision?: Record<string, boolean>;
   /** Non-secret adapter options, also available when previewing an inactive provider. */
   options?: Record<string, string | number | boolean>;
   voices?: ConfiguredTTSVoice[];
@@ -236,6 +248,7 @@ export type ModelSettingsChange =
     }
   | {
       kind: 'provider';
+      name?: string;
       id: string;
       preset: string;
       /** Omitted: keep the stored key. Empty string: remove it. */
@@ -244,6 +257,8 @@ export type ModelSettingsChange =
       models?: string[] | null;
       /** Omitted: keep the stored windows. Null or empty: remove them all. */
       modelContextWindows?: Record<string, number> | null;
+      /** Omitted: keep the stored vision flags. Null or empty: remove them all. */
+      modelVision?: Record<string, boolean> | null;
     }
   | { kind: 'remove-provider'; id: string };
 
@@ -307,19 +322,22 @@ function capabilityModels(
   {
     chatOnly = false,
     baseUrl,
-    strictModels = false,
+    workspace = false,
     deployment,
     providerId,
     declared,
+    declaredVision,
     unsupported,
   }: {
     chatOnly?: boolean;
     baseUrl?: string;
-    strictModels?: boolean;
+    workspace?: boolean;
     deployment?: ModelConfigFile;
     providerId?: string;
     /** Context windows the provider declares per chat model (`modelContextWindows`). */
     declared?: Record<string, number>;
+    /** Opt-in vision flags the provider declares per chat model (`modelVision`). */
+    declaredVision?: Record<string, boolean>;
     /** Capabilities the account behind the key does not have (`unsupportedCapabilities`). */
     unsupported?: readonly SlotCapability[];
   } = {},
@@ -331,6 +349,7 @@ function capabilityModels(
     if (
       chatOnly &&
       capability !== 'chat' &&
+      !isWorkspaceCustomImagePreset(capability, preset.id) &&
       !acceptsWorkspaceToolBaseUrl(capability, preset.capabilities[capability]!.registryId, baseUrl)
     )
       continue;
@@ -338,32 +357,53 @@ function capabilityModels(
     const registryId = preset.capabilities[capability]?.registryId;
     if (registryId && isForceDisabled(capability, registryId)) continue;
     const offered = preset.trustsModelCatalogue === false ? [] : presetModels(preset, capability);
-    // A provider's own model list narrows (or names) the chat models it serves.
-    const authorized =
-      strictModels && providerId
-        ? deploymentAuthorizedModels(deployment, providerId, capability)
-        : pinned;
-    const models =
-      (capability === 'chat' && pinned?.length) || strictModels
-        ? (authorized ?? []).map(
-            (id) =>
-              offered.find((model) => model.id === id) ??
-              catalogueModel(capability, registryId!, id),
-          )
-        : offered;
-    // A declared window shows on a row the catalogue says nothing about; the
-    // catalogue's own value stays, except on an endpoint the preset says the
-    // catalogue does not describe (mirrors how the calls resolve it).
+    // A provider's own model list narrows (or names) the models it serves.
+    const allowed =
+      providerId && registryId
+        ? providerModelAllowlist(deployment, providerId, registryId, capability)
+        : undefined;
+    let ids =
+      (capability === 'chat' ||
+        (capability === 'image' && preset.trustsModelCatalogue === false)) &&
+      pinned?.length
+        ? pinned
+        : undefined;
+    if (allowed) ids = workspace ? ids?.filter((id) => allowed.includes(id)) : allowed;
+    const models = ids
+      ? ids.map(
+          (id) =>
+            offered.find((model) => model.id === id) ?? catalogueModel(capability, registryId!, id),
+        )
+      : offered;
+    // Declared per-model metadata shows on a row the catalogue says nothing
+    // about; the catalogue's own values stay, except on an endpoint the preset
+    // says the catalogue does not describe (mirrors how the calls resolve it).
     const withDeclared =
-      capability !== 'chat' || !declared
+      capability !== 'chat' || (!declared && !declaredVision)
         ? models
         : models.map((row) => {
-            const window = Object.hasOwn(declared, row.id) ? declared[row.id] : undefined;
-            if (window === undefined) return row;
-            if (row.contextWindow !== undefined && preset.trustsModelCatalogue !== false) {
-              return row;
+            let next = row;
+            const window =
+              declared && Object.hasOwn(declared, row.id) ? declared[row.id] : undefined;
+            if (
+              window !== undefined &&
+              (next.contextWindow === undefined || preset.trustsModelCatalogue === false)
+            ) {
+              next = { ...next, contextWindow: window };
             }
-            return { ...row, contextWindow: window };
+            const vision =
+              declaredVision && Object.hasOwn(declaredVision, row.id)
+                ? declaredVision[row.id]
+                : undefined;
+            if (
+              vision !== undefined &&
+              // An account model gets its input capabilities from the account's catalogue.
+              !serverLanguageModelAdapter(registryId ?? '') &&
+              (next.capabilities?.vision === undefined || preset.trustsModelCatalogue === false)
+            ) {
+              next = { ...next, capabilities: { ...next.capabilities, vision } };
+            }
+            return next;
           });
     result[capability] = { models: withDeclared, ...(registryId ? { registryId } : {}) };
   }
@@ -409,11 +449,19 @@ function workspacePresetProblem(preset: ProviderPreset): string | undefined {
   if (preset.capabilities.chat?.registryId === 'bedrock') {
     return 'Amazon Bedrock can only be configured by the deployment (openmaic.yml)';
   }
+  // A provider the server signs in to is offered where this installation can use it.
+  const adapter = serverLanguageModelAdapter(preset.capabilities.chat?.registryId ?? '');
+  const adapterProblem = adapter?.problem();
+  if (adapterProblem) return adapterProblem.message;
   // The settings take one key per provider; a key pair stays in openmaic.yml.
   if (preset.requiresCredentials) {
     return `${preset.name} authenticates with a key pair, which only the deployment (openmaic.yml) can configure`;
   }
-  if (preset.requiresBaseUrl && !preset.capabilities.chat) {
+  if (
+    preset.requiresBaseUrl &&
+    !preset.capabilities.chat &&
+    preset.id !== OPENAI_COMPATIBLE_IMAGE_PRESET_ID
+  ) {
     return `A custom endpoint for ${preset.name} can only be configured by the deployment (openmaic.yml)`;
   }
   for (const [capability, target] of Object.entries(preset.capabilities) as [
@@ -526,7 +574,10 @@ function withCloneTarget(view: ProviderView): ProviderView {
 }
 
 /** The view of the settings for a workspace's stored configuration (or none). */
-export function modelSettingsView(stored: StoredWorkspaceConfig | null): ModelSettingsView {
+export function modelSettingsView(
+  stored: StoredWorkspaceConfig | null,
+  owner?: OwnerPrincipal,
+): ModelSettingsView {
   const { layer: deployment } = deploymentConfig();
   const workspace: ModelConfigLayer | null = stored
     ? { source: 'workspace', config: stored.config }
@@ -548,20 +599,22 @@ export function modelSettingsView(stored: StoredWorkspaceConfig | null): ModelSe
         preset: provider.preset,
         ...presetLabel(provider.preset),
         source: 'deployment' as const,
+        ...(provider.name ? { name: provider.name } : {}),
         ...(provider.models ? { models: [...provider.models] } : {}),
         ...(provider.modelContextWindows
           ? { modelContextWindows: { ...provider.modelContextWindows } }
           : {}),
+        ...(provider.modelVision ? { modelVision: { ...provider.modelVision } } : {}),
         ...(provider.options ? { options: { ...provider.options } } : {}),
         ...(provider.voices ? { voices: provider.voices.map((voice) => ({ ...voice })) } : {}),
         ...(provider.unsupportedCapabilities
           ? { unsupportedCapabilities: [...provider.unsupportedCapabilities] }
           : {}),
         capabilities: capabilityModels(getProviderPreset(provider.preset), provider.models, {
-          strictModels: usesServerCredentials(provider),
           deployment: deployment?.config,
           providerId: id,
           declared: provider.modelContextWindows,
+          declaredVision: provider.modelVision,
           unsupported: provider.unsupportedCapabilities,
         }),
       }),
@@ -572,21 +625,27 @@ export function modelSettingsView(stored: StoredWorkspaceConfig | null): ModelSe
         preset: provider.preset,
         ...presetLabel(provider.preset),
         source: 'workspace' as const,
+        ...(provider.name ? { name: provider.name } : {}),
         ...(provider.baseUrl ? { baseUrl: viewEndpoint(provider.baseUrl) } : {}),
         ...(provider.models ? { models: [...provider.models] } : {}),
         ...(provider.modelContextWindows
           ? { modelContextWindows: { ...provider.modelContextWindows } }
           : {}),
+        ...(provider.modelVision ? { modelVision: { ...provider.modelVision } } : {}),
         ...(provider.options ? { options: { ...provider.options } } : {}),
         ...(provider.voices ? { voices: provider.voices.map((voice) => ({ ...voice })) } : {}),
         ...(provider.unsupportedCapabilities
           ? { unsupportedCapabilities: [...provider.unsupportedCapabilities] }
           : {}),
         capabilities: capabilityModels(getProviderPreset(provider.preset), provider.models, {
+          workspace: true,
+          deployment: deployment?.config,
+          providerId: id,
           // An official regional endpoint is the service's own, not a custom one.
           chatOnly: provider.baseUrl !== undefined && !officialEndpointOf(provider),
           baseUrl: provider.baseUrl,
           declared: provider.modelContextWindows,
+          declaredVision: provider.modelVision,
           unsupported: provider.unsupportedCapabilities,
         }),
         key: {
@@ -604,6 +663,14 @@ export function modelSettingsView(stored: StoredWorkspaceConfig | null): ModelSe
       capabilities: { webFetch: { models: [], registryId: DEFAULT_WEB_FETCH_PROVIDER.id } },
     },
   ];
+
+  if (owner && isPersonalInstallationOwner(owner)) {
+    for (const provider of providers) {
+      const registryId = provider.capabilities.chat?.registryId;
+      const adapter = registryId && serverLanguageModelAdapter(registryId);
+      if (adapter && !adapter.problem()) provider.accountModelsUrl = adapter.modelsUrl;
+    }
+  }
 
   const deploymentSlots = deployment?.config.slots ?? {};
   const workspaceSlots = counted?.config.slots ?? {};
@@ -641,7 +708,10 @@ export function modelSettingsView(stored: StoredWorkspaceConfig | null): ModelSe
           kind: preset.kind,
           capabilities,
           requiresBaseUrl: needsOwnEndpoint(preset),
-          customEndpoint: Boolean(preset.capabilities.chat) || regionalEndpoint !== undefined,
+          customEndpoint:
+            Boolean(preset.capabilities.chat) ||
+            preset.id === OPENAI_COMPATIBLE_IMAGE_PRESET_ID ||
+            regionalEndpoint !== undefined,
           ...(regionalEndpoint ? { regionalEndpoint } : {}),
           // Only what can be assigned: a capability the operator switched off is out.
           recommended: Object.fromEntries(
@@ -680,7 +750,8 @@ async function checkProvider(id: string, provider: Provider): Promise<void> {
   // (lib/server/model-config/media.ts refuses anything else at run time). A
   // regional service's own endpoint names its region on the official host.
   const regional = presetRegionalEndpointTemplate(preset);
-  if (provider.baseUrl && !preset.capabilities.chat) {
+  const customImagePreset = preset.id === OPENAI_COMPATIBLE_IMAGE_PRESET_ID;
+  if (provider.baseUrl && !preset.capabilities.chat && !customImagePreset) {
     if (regional && presetOfficialRegionalEndpoint(preset, provider.baseUrl)) return;
     throw new ModelSettingsError(
       'INVALID_PROVIDER',
@@ -707,8 +778,25 @@ async function checkProvider(id: string, provider: Provider): Promise<void> {
         'Put credentials in the API key, not in the base URL',
       );
     }
-    const problem = await validateClientBaseUrl(provider.baseUrl);
-    if (problem) throw new ModelSettingsError('INVALID_PROVIDER', problem);
+    if (customImagePreset) {
+      if (provider.baseUrl.includes('?') || provider.baseUrl.includes('#')) {
+        throw new ModelSettingsError(
+          'INVALID_PROVIDER',
+          'Base URL must not contain a query string or fragment',
+        );
+      }
+      if (isLocalEndpoint(provider.baseUrl)) {
+        throw new ModelSettingsError(
+          'INVALID_PROVIDER',
+          `The ${preset.name} preset cannot target a local network from workspace settings; configure local endpoints in openmaic.yml`,
+        );
+      }
+      const problem = await validatePublicUrlForSSRF(provider.baseUrl);
+      if (problem) throw new ModelSettingsError('INVALID_PROVIDER', problem);
+    } else {
+      const problem = await validateClientBaseUrl(provider.baseUrl);
+      if (problem) throw new ModelSettingsError('INVALID_PROVIDER', problem);
+    }
   }
   void id;
 }
@@ -873,6 +961,29 @@ export async function applyModelSettingsChange(
             Object.entries(declaredSource).filter(([modelId]) => models.includes(modelId)),
           )
         : undefined;
+    const declaredVisionSource =
+      change.modelVision === undefined ? existing?.modelVision : (change.modelVision ?? undefined);
+    if (
+      declaredVisionSource &&
+      Object.keys(declaredVisionSource).length &&
+      change.models === undefined
+    ) {
+      const stray = Object.keys(declaredVisionSource).find(
+        (modelId) => !(existing?.models ?? []).includes(modelId),
+      );
+      if (stray) {
+        throw new ModelSettingsError(
+          'INVALID_PROVIDER',
+          `modelVision: ${stray} is not in this provider's model list`,
+        );
+      }
+    }
+    const modelVision =
+      models?.length && declaredVisionSource
+        ? Object.fromEntries(
+            Object.entries(declaredVisionSource).filter(([modelId]) => models.includes(modelId)),
+          )
+        : undefined;
     // What the account behind the key lacks belongs to that key: a new key
     // takes what its vendor reported (or nothing), an edit that keeps the key
     // and the endpoint keeps it, a custom endpoint is no longer the plan's.
@@ -885,7 +996,9 @@ export async function applyModelSettingsChange(
         : existing?.preset === change.preset && !existing.baseUrl
           ? existing.unsupportedCapabilities
           : undefined;
+    const name = change.name?.trim() || existing?.name;
     const provider: Provider = {
+      ...(name ? { name } : {}),
       preset: change.preset,
       ...(apiKey ? { apiKey } : {}),
       ...(baseUrl ? { baseUrl } : {}),
@@ -893,6 +1006,7 @@ export async function applyModelSettingsChange(
       ...(modelContextWindows && Object.keys(modelContextWindows).length
         ? { modelContextWindows }
         : {}),
+      ...(modelVision && Object.keys(modelVision).length ? { modelVision } : {}),
       ...(unsupportedCapabilities?.length ? { unsupportedCapabilities } : {}),
     };
     await checkProvider(change.id, provider);
@@ -909,11 +1023,13 @@ export async function applyModelSettingsChange(
     // when the provider itself is removed.
     if (change.apiKey === '') {
       const preset = getProviderPreset(provider.preset)!;
-      dropAssignmentsNaming(slots, change.id, (slot) => {
-        const capability = getSlot(slot).capability;
-        const registryId = preset.capabilities[capability]?.registryId;
-        return !registryId || registryRequiresApiKey(capability, registryId);
-      });
+      if (!preset.apiKeyOptional) {
+        dropAssignmentsNaming(slots, change.id, (slot) => {
+          const capability = getSlot(slot).capability;
+          const registryId = preset.capabilities[capability]?.registryId;
+          return !registryId || registryRequiresApiKey(capability, registryId);
+        });
+      }
     }
   } else {
     if (!Object.hasOwn(providers, change.id)) {
@@ -985,14 +1101,12 @@ export async function applyModelSettingsChange(
       }
       if (resolution.status === 'assigned' && getSlot(slot as SlotId).capability !== 'chat') {
         for (const target of [resolution, resolution.fallback]) {
+          const capability = getSlot(slot as SlotId).capability;
           if (
             target?.providerSource === 'workspace' &&
             target.customBaseUrl &&
-            !acceptsWorkspaceToolBaseUrl(
-              getSlot(slot as SlotId).capability,
-              target.registryId,
-              target.baseUrl,
-            )
+            !isWorkspaceCustomImagePreset(capability, target.presetId) &&
+            !acceptsWorkspaceToolBaseUrl(capability, target.registryId, target.baseUrl)
           ) {
             throw new ModelSettingsError(
               'INVALID_ASSIGNMENT',
@@ -1063,6 +1177,7 @@ const importedProviderSchema = z
     baseUrl: z.string().min(1).optional(),
     models: z.array(z.string().min(1)).min(1).optional(),
     modelContextWindows: z.record(z.string().min(1), z.number().int().positive()).optional(),
+    modelVision: z.record(z.string().min(1), z.boolean()).optional(),
   })
   .strict();
 
@@ -1087,7 +1202,7 @@ function storesProposedProvider(
       officialEndpointOf({ preset: proposed.preset, baseUrl: proposed.baseUrl })) ||
     proposed.baseUrl;
   const models = (list: string[] | undefined) => JSON.stringify(list?.length ? list : []);
-  const windows = (map: Record<string, number> | undefined) =>
+  const sortedRecord = (map: Record<string, unknown> | undefined) =>
     JSON.stringify(
       map && Object.keys(map).length
         ? Object.fromEntries(Object.entries(map).sort(([a], [b]) => a.localeCompare(b)))
@@ -1100,7 +1215,8 @@ function storesProposedProvider(
     stored.preset === proposed.preset &&
     stored.baseUrl === baseUrl &&
     models(stored.models) === models(proposed.models) &&
-    windows(stored.modelContextWindows) === windows(proposed.modelContextWindows)
+    sortedRecord(stored.modelContextWindows) === sortedRecord(proposed.modelContextWindows) &&
+    sortedRecord(stored.modelVision) === sortedRecord(proposed.modelVision)
   );
 }
 

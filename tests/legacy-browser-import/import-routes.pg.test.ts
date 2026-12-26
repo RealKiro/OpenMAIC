@@ -1,7 +1,7 @@
 /**
  * The importer against the real app routes and a real PostgreSQL: the
- * persistence endpoint (documents, runtime, assets), the library listing and
- * the folder routes, each resolving the owner from the anonymous cookie. The
+ * persistence endpoint (documents, runtime, assets) and the Runtime's course
+ * library, each resolving the owner from the anonymous cookie. The
  * browser side is fake-indexeddb; every request the importer and the app
  * seams send is routed in-process to the route handlers.
  *
@@ -21,6 +21,7 @@ import { freshStageId } from '@/lib/legacy-browser-import/ids';
 import { LEDGER_KEY, loadLedger } from '@/lib/legacy-browser-import/ledger';
 import { getServerPersistenceProvider } from '@/lib/persistence/server-provider';
 
+import { startTestRuntime } from '../helpers/web-runtime';
 import { MemoryStorage, NOW, course, dumpLegacyDatabases, freshBrowser } from './harness';
 import { DOCS_COURSE, GEN_IMAGE, NARRATION, TABLES_COURSE, seedLatestBrowser } from './fixtures';
 
@@ -33,6 +34,7 @@ const OWNER_A = `anon:${COOKIE_A}`;
 describe.skipIf(!contractUrl)('the legacy browser importer against the app routes', () => {
   let admin: Pool;
   let pool: Pool;
+  let runtime: Awaited<ReturnType<typeof startTestRuntime>>;
   /** The browser's owner cookie; `undefined` is a browser that holds none. */
   let cookie: string | undefined = COOKIE_A;
   let storage: MemoryStorage;
@@ -69,17 +71,9 @@ describe.skipIf(!contractUrl)('the legacy browser importer against the app route
       const { handlePersistenceRequest } = await import('@/app/api/persistence/[...path]/route');
       return handlePersistenceRequest(request, { poolFactory: () => pool });
     }
-    if (path === '/api/stages') {
-      const route = await import('@/app/api/stages/route');
-      return route.GET(request as never);
-    }
-    if (path === '/api/folders') {
-      const route = await import('@/app/api/folders/route');
-      return method === 'POST' ? route.POST(request as never) : route.GET(request as never);
-    }
-    if (path === '/api/folders/members') {
-      const route = await import('@/app/api/folders/members/route');
-      return route.POST(request as never);
+    if (path.startsWith('/api/v1/')) {
+      const route = await import('@/app/api/v1/[...path]/route');
+      return method === 'POST' ? route.POST(request) : route.GET(request);
     }
     if (path === '/api/identity/legacy-import-binding') {
       const route = await import('@/app/api/identity/legacy-import-binding/route');
@@ -98,8 +92,8 @@ describe.skipIf(!contractUrl)('the legacy browser importer against the app route
   }
 
   async function libraryIds(): Promise<string[]> {
-    const body = (await (await call('/api/stages')).json()) as { stages: { id: string }[] };
-    return body.stages.map((stage) => stage.id).sort();
+    const body = (await (await call('/api/v1/courses')).json()) as { courses: { id: string }[] };
+    return body.courses.map((course) => course.id).sort();
   }
 
   async function assetText(id: string): Promise<string> {
@@ -146,12 +140,14 @@ describe.skipIf(!contractUrl)('the legacy browser importer against the app route
     const databaseUrl = `${contractUrl}${contractUrl!.includes('?') ? '&' : '?'}application_name=legacy-browser-import`;
     process.env.DATABASE_URL = databaseUrl;
     process.env.ASSET_S3_BUCKET = '';
-    // Prime the provider for this URL so the library and folder routes use
+    // Prime the provider for this URL so the Runtime uses
     // this schema's pool too.
     await getServerPersistenceProvider(databaseUrl, () => pool);
+    runtime = await startTestRuntime();
   });
 
   afterAll(async () => {
+    await runtime?.close();
     for (const [name, value] of Object.entries(previousEnv)) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
@@ -210,24 +206,23 @@ describe.skipIf(!contractUrl)('the legacy browser importer against the app route
     const audioId = docs.scenes[1]!.actions![0]!.audioId!;
     expect(await assetText(audioId)).toBe(Buffer.from(await NARRATION.arrayBuffer()).toString());
 
-    // Runtime, as the runtime contract serves it to this learner.
-    const sessions = (await (
-      await call(
-        `/api/persistence/runtime/stages/${DOCS_COURSE}/learners/${encodeURIComponent(OWNER_A)}/sessions`,
-      )
-    ).json()) as { kind: string }[];
-    expect(sessions.map((session) => session.kind).sort()).toEqual(['quizAttempt', 'whiteboard']);
+    // The learner's records. Quiz attempts are served by the Runtime only.
+    const sessions = await pool.query<{ kind: string }>(
+      'SELECT kind FROM runtime_sessions WHERE stage_id = $1 AND learner_key = $2 ORDER BY kind',
+      [DOCS_COURSE, OWNER_A],
+    );
+    expect(sessions.rows.map((row) => row.kind)).toEqual(['quizAttempt', 'whiteboard']);
 
     // Folders and membership, as the library lists them.
-    const folders = (await (await call('/api/folders')).json()) as {
+    const folders = (await (await call('/api/v1/folders')).json()) as {
       folders: { id: string; name: string }[];
     };
     expect(folders.folders.map((folder) => folder.name).sort()).toEqual(['Empty', 'Physics']);
-    const listing = (await (await call('/api/stages')).json()) as {
-      stages: { id: string; folderId?: string }[];
+    const listing = (await (await call('/api/v1/courses')).json()) as {
+      courses: { id: string; folderId?: string }[];
     };
     const physics = folders.folders.find((folder) => folder.name === 'Physics')!;
-    expect(listing.stages.find((stage) => stage.id === TABLES_COURSE)?.folderId).toBe(physics.id);
+    expect(listing.courses.find(({ id }) => id === TABLES_COURSE)?.folderId).toBe(physics.id);
 
     expect(await dumpLegacyDatabases()).toEqual(legacyBefore);
 
@@ -295,11 +290,9 @@ describe.skipIf(!contractUrl)('the legacy browser importer against the app route
 
   it('imports nothing for a second owner of the same browser', async () => {
     await seedLatestBrowser(storage);
-    // Owner A's run binds the browser, then stops on its first course write.
-    let failed = false;
+    // Owner A's run binds the browser, then cannot write its courses.
     onRequest = (method, path) => {
-      if (!failed && method === 'PUT' && path.startsWith('/api/persistence/documents/')) {
-        failed = true;
+      if (method === 'POST' && path.endsWith('/create')) {
         throw new TypeError('Failed to fetch');
       }
     };
@@ -322,7 +315,7 @@ describe.skipIf(!contractUrl)('the legacy browser importer against the app route
     // Another tab signs in as an unrelated owner right before the first
     // course is written: the server resolves B for that write.
     onRequest = (method, path) => {
-      if (method === 'PUT' && path.startsWith('/api/persistence/documents/')) cookie = COOKIE_B;
+      if (method === 'POST' && path.endsWith('/create')) cookie = COOKIE_B;
     };
 
     const outcome = await runLegacyBrowserImport({ storage, locks: null, now: () => NOW });
@@ -361,10 +354,10 @@ describe.skipIf(!contractUrl)('the legacy browser importer against the app route
     if (match) cookie = match[1];
   }
 
-  /** The browser loading a page: the document request, through the middleware. */
+  /** The browser loading a page: the document request, through the proxy. */
   async function loadPage(path = '/'): Promise<void> {
-    const { middleware } = await import('@/middleware');
-    const response = await middleware(
+    const { proxy } = await import('@/proxy');
+    const response = await proxy(
       new NextRequest(`http://localhost${path}`, {
         headers: {
           accept: 'text/html',
@@ -396,7 +389,7 @@ describe.skipIf(!contractUrl)('the legacy browser importer against the app route
     // held until after the importer has bound the browser, and only then
     // reaches the browser.
     const [slow, fast] = await Promise.all([
-      call('/api/stages'),
+      call('/api/v1/courses'),
       call('/api/persistence/learner-key'),
     ]);
     arrive(fast);

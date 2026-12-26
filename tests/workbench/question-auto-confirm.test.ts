@@ -30,6 +30,7 @@ import {
   useQuestionAutoConfirm,
 } from '@/lib/workbench/question-auto-confirm';
 import { useQuestionDrafts } from '@/lib/workbench/question-host';
+import type { QuestionAnswer } from '@/lib/workbench/question-answer';
 import { sessionScopedKey } from '@/lib/workbench/request-scope';
 import { useWorkbenchStore, type ChatNode } from '@/lib/workbench/session-store';
 import { useSettingsStore } from '@/lib/store/settings';
@@ -42,7 +43,7 @@ function question(extra: Partial<ChatNode> = {}): ChatNode {
     kind: 'question',
     text: 'Build this plan?',
     questionOptions: [
-      { id: 'go', label: 'Go ahead', recommended: true },
+      { id: 'go', label: 'Go ahead', recommended: true, autoConfirm: true },
       { id: 'change', label: 'Change it' },
     ],
     ...extra,
@@ -96,6 +97,17 @@ describe('canAutoConfirm', () => {
         node: question({ questionOptions: [{ id: 'a', label: 'A' }] }),
       }),
     ).toBe(false);
+  });
+
+  it('waits for the user when the recommendation is not marked autoConfirm', () => {
+    const upload = question({
+      questionOptions: [
+        { id: 'upload', label: 'I will upload a smaller file', recommended: true },
+        { id: 'skip', label: 'Go on without it' },
+      ],
+    });
+    expect(recommendedOption(upload)?.id).toBe('upload');
+    expect(canAutoConfirm({ ...eligible, node: upload })).toBe(false);
   });
 
   it('treats a multi-select question by the same rules', () => {
@@ -210,10 +222,12 @@ describe('the answer form', () => {
   let root: Root;
   let container: HTMLDivElement;
   let answers: string[];
+  let provenances: (QuestionAnswer | undefined)[];
   let visibility: DocumentVisibilityState;
 
-  const onAnswer = async (text: string) => {
+  const onAnswer = async (text: string, answer?: QuestionAnswer) => {
     answers.push(text);
+    provenances.push(answer);
     return true;
   };
 
@@ -222,8 +236,6 @@ describe('the answer form', () => {
     useQuestionAutoConfirm.setState({
       live: live ? [key] : [],
       stopped: [],
-      autoConfirmed: [],
-      loaded: true,
     });
     await act(async () =>
       root.render(createElement(QuestionForm, { node, onAnswer, onDismiss: () => {} })),
@@ -245,6 +257,7 @@ describe('the answer form', () => {
     vi.useFakeTimers();
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     answers = [];
+    provenances = [];
     visibility = 'visible';
     vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
     useQuestionDrafts.setState({ drafts: {} });
@@ -271,7 +284,68 @@ describe('the answer form', () => {
     expect(autoSwitch()?.getAttribute('aria-checked')).toBe('true');
     await advance(DURATION);
     expect(answers).toEqual(['Go ahead']);
-    expect(useQuestionAutoConfirm.getState().autoConfirmed).toContain(key);
+    // The record says the interface chose it, not the user.
+    expect(provenances).toEqual([{ questionSeq: 7, source: 'auto_confirm', optionIds: ['go'] }]);
+  });
+
+  describe('says how the answer was given', () => {
+    const click = async (testId: string) =>
+      act(async () => {
+        container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)?.click();
+      });
+
+    it('a picked option is an option answer', async () => {
+      await mount(question(), false);
+      await click('workbench-question-form-option-change');
+      await click('workbench-question-form-submit');
+      expect(answers).toEqual(['Change it']);
+      expect(provenances).toEqual([{ questionSeq: 7, source: 'option', optionIds: ['change'] }]);
+    });
+
+    it('a written answer is free text', async () => {
+      useQuestionDrafts.setState({
+        drafts: {
+          [key]: { picked: [], otherPicked: true, otherText: ' Shorter, please ', openText: '' },
+        },
+      });
+      await mount(question(), false);
+      await click('workbench-question-form-submit');
+      expect(answers).toEqual(['Shorter, please']);
+      expect(provenances).toEqual([
+        { questionSeq: 7, source: 'free_text', written: 'Shorter, please' },
+      ]);
+    });
+
+    it('canned picks with a written addition are free text that names the picks', async () => {
+      useQuestionDrafts.setState({
+        drafts: {
+          [key]: { picked: ['change', 'go'], otherPicked: true, otherText: 'and', openText: '' },
+        },
+      });
+      await mount(question({ questionMultiSelect: true }), false);
+      await click('workbench-question-form-submit');
+      expect(provenances).toEqual([
+        { questionSeq: 7, source: 'free_text', optionIds: ['go', 'change'], written: 'and' },
+      ]);
+    });
+
+    it('a click on the transcript card is an option answer', async () => {
+      useWorkbenchStore.setState({ sessionId: SESSION, chat: [question()] } as never);
+      await act(async () =>
+        root.render(createElement(QuestionCard, { node: question(), onAnswer })),
+      );
+      await click('workbench-question-option-go');
+      expect(answers).toEqual(['Go ahead']);
+      expect(provenances).toEqual([{ questionSeq: 7, source: 'option', optionIds: ['go'] }]);
+    });
+
+    it('sends none for a question whose key names no event', async () => {
+      await mount(question({ key: 'local-1' }), false);
+      await click('workbench-question-form-option-go');
+      await click('workbench-question-form-submit');
+      expect(answers).toEqual(['Go ahead']);
+      expect(provenances).toEqual([undefined]);
+    });
   });
 
   describe('settings that have not loaded yet', () => {
@@ -352,7 +426,7 @@ describe('the answer form', () => {
   it('sends once when two forms count down for the same question', async () => {
     const node = question();
     useWorkbenchStore.setState({ sessionId: SESSION, chat: [node] } as never);
-    useQuestionAutoConfirm.setState({ live: [key], stopped: [], autoConfirmed: [], loaded: true });
+    useQuestionAutoConfirm.setState({ live: [key], stopped: [] });
     await act(async () =>
       root.render(
         createElement(
@@ -395,6 +469,24 @@ describe('the answer form', () => {
     expect(answers).toEqual([]);
   });
 
+  it('labels a recommendation the user has to act on, and waits for them', async () => {
+    await mount(
+      question({
+        questionOptions: [
+          { id: 'upload', label: 'I will upload a smaller file', recommended: true },
+          { id: 'skip', label: 'Go on without it' },
+        ],
+      }),
+    );
+    const label = container.querySelector('[data-testid="workbench-question-form-recommended"]');
+    expect(label).not.toBeNull();
+    expect(label?.textContent).not.toMatch(/\d+s/);
+    expect(form()?.getAttribute('data-auto-confirm')).not.toBe('running');
+    expect(autoSwitch()).toBeNull();
+    await advance(DURATION * 10);
+    expect(answers).toEqual([]);
+  });
+
   it('does not count down with the preference off, and shows the switch off', async () => {
     useSettingsStore.setState({ autoConfirmRecommendedAnswer: false });
     await mount();
@@ -424,6 +516,54 @@ describe('the answer form', () => {
     expect(answers).toEqual([]);
   });
 
+  describe('with the question open in another tab', () => {
+    let tabs: Set<{ onmessage: ((event: { data: unknown }) => void) | null }>;
+    beforeEach(() => {
+      tabs = new Set();
+      vi.stubGlobal(
+        'BroadcastChannel',
+        class {
+          onmessage: ((event: { data: unknown }) => void) | null = null;
+          constructor(readonly name: string) {
+            tabs.add(this);
+          }
+          postMessage(data: unknown) {
+            for (const tab of tabs) if (tab !== this) tab.onmessage?.({ data });
+          }
+          close() {
+            tabs.delete(this);
+          }
+        },
+      );
+    });
+
+    it('stops when the user is busy with it there', async () => {
+      await mount();
+      const told = new BroadcastChannel('openmaic:question-stopped');
+      await act(async () => told.postMessage(sessionScopedKey(SESSION, 'another question')));
+      expect(form()?.getAttribute('data-auto-confirm')).toBe('running');
+      await act(async () => told.postMessage(key));
+      await advance(DURATION * 2);
+      expect(answers).toEqual([]);
+    });
+
+    it('tells it once when the user touches the question here, or it is answered', async () => {
+      const heard: unknown[] = [];
+      const other = new BroadcastChannel('openmaic:question-stopped');
+      other.onmessage = ({ data }) => heard.push(data);
+      await mount();
+      const press = () => form()?.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      await act(async () => press());
+      await act(async () => press());
+      expect(heard).toEqual([key]);
+      heard.length = 0;
+      await mount();
+      await advance(DURATION);
+      expect(answers).toEqual(['Go ahead']);
+      expect(heard).toEqual([key]);
+    });
+  });
+
   it('ignores a lone modifier key', async () => {
     await mount();
     await act(async () => {
@@ -444,6 +584,34 @@ describe('the answer form', () => {
     visibility = 'visible';
     await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
     await advance(DURATION - 2000);
+    expect(answers).toEqual(['Go ahead']);
+  });
+
+  it('a countdown that starts on a hidden surface starts paused (#2283)', async () => {
+    container.setAttribute('aria-hidden', 'true');
+    await mount();
+    expect(form()?.getAttribute('data-auto-confirm')).toBe('paused');
+    await advance(DURATION * 3);
+    expect(answers).toEqual([]);
+    container.removeAttribute('aria-hidden');
+    // The surface poll is on the countdown's own cadence; then the rest runs.
+    await advance(250);
+    expect(form()?.getAttribute('data-auto-confirm')).toBe('running');
+    await advance(DURATION);
+    expect(answers).toEqual(['Go ahead']);
+  });
+
+  it('pauses when the workspace hides the surface mid-countdown, and resumes with the time left (#2283)', async () => {
+    await mount();
+    await advance(2000);
+    // Another tab in the strip, the pane folded, another page: the pane says so.
+    container.setAttribute('aria-hidden', 'true');
+    await advance(300);
+    expect(form()?.getAttribute('data-auto-confirm')).toBe('paused');
+    await advance(DURATION * 3);
+    expect(answers).toEqual([]);
+    container.removeAttribute('aria-hidden');
+    await advance(250 + DURATION - 2000);
     expect(answers).toEqual(['Go ahead']);
   });
 
@@ -556,13 +724,11 @@ describe('the answer form', () => {
 
   it('labels the answered card as auto-selected', async () => {
     const node = question({ questionAnswered: true });
-    useWorkbenchStore.setState({ sessionId: SESSION, chat: [node] } as never);
-    useQuestionAutoConfirm.setState({ autoConfirmed: [key], loaded: true });
-    await act(async () => root.render(createElement(QuestionCard, { node })));
+    const auto = { ...node, questionAutoConfirmed: true as const };
+    await act(async () => root.render(createElement(QuestionCard, { node: auto })));
     expect(
       container.querySelector('[data-testid="workbench-question-auto-confirmed"]'),
     ).not.toBeNull();
-    useQuestionAutoConfirm.setState({ autoConfirmed: [] });
     await act(async () => root.render(createElement(QuestionCard, { node })));
     expect(container.querySelector('[data-testid="workbench-question-auto-confirmed"]')).toBeNull();
   });

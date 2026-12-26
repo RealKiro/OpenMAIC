@@ -1,7 +1,12 @@
 import type { Page } from '@playwright/test';
 import { expect, test } from '../fixtures/base';
 import { ClassroomPage } from '../pages/classroom.page';
-import { seedServerDocument, setCurrentScene, uniqueStageId } from '../fixtures/server-seed';
+import {
+  gotoSettled,
+  seedServerDocument,
+  setCurrentScene,
+  uniqueStageId,
+} from '../fixtures/server-seed';
 
 test.setTimeout(120_000);
 
@@ -37,7 +42,7 @@ async function seedSlideWithBoard(page: Page, actions: unknown[]): Promise<strin
       }),
     );
   });
-  await page.goto('/', { waitUntil: 'networkidle' });
+  await gotoSettled(page, '/');
 
   const stageId = uniqueStageId('e2e-whiteboard-pick-transition');
   const now = Date.now();
@@ -132,7 +137,8 @@ const referenceButton = (page: Page) =>
   page.getByRole('button', { name: 'Reference content', exact: true });
 const slidePicker = (page: Page) => page.getByTestId('slide-element-pick-overlay');
 const boardPicker = (page: Page) => page.getByTestId('whiteboard-element-pick-overlay');
-const boardFact = (page: Page) => page.locator('[id="screen-element-board-fact"] > div').first();
+const boardFact = (page: Page) =>
+  page.locator('[id="screen-element-board-fact"] .base-element-text').first();
 
 test('closing the whiteboard manually ends an armed whiteboard picker', async ({ page }) => {
   await seedSlideWithBoard(page, []);
