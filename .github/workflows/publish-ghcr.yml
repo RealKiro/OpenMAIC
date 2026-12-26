@@ -17,7 +17,7 @@ name: Publish main image to GHCR
 # Requires no new secret: GITHUB_TOKEN is enough with `packages: write` below.
 # All NEXT_PUBLIC_* flags are build-time values (see deployment.mdx), so they
 # are wired to repository Variables and must be set before running the build.
-# Set ALPINE_MIRROR / NPM_REGISTRY variables if the default registries are slow.
+# Set DEBIAN_MIRROR / NPM_REGISTRY variables if the default registries are slow.
 
 on:
   push:
@@ -85,19 +85,16 @@ jobs:
           provenance: false
           sbom: false
           build-args: |
-            ALPINE_MIRROR=${{ vars.ALPINE_MIRROR }}
+            DEBIAN_MIRROR=${{ vars.DEBIAN_MIRROR }}
             NPM_REGISTRY=${{ vars.NPM_REGISTRY }}
             ALLOWED_FRAME_ANCESTORS=${{ vars.ALLOWED_FRAME_ANCESTORS }}
             INTERACTIVE_ASSET_BASE_URL=${{ vars.INTERACTIVE_ASSET_BASE_URL }}
             NEXT_PUBLIC_MAIC_EDITOR_ENABLED=${{ vars.NEXT_PUBLIC_MAIC_EDITOR_ENABLED }}
-            NEXT_PUBLIC_MAIC_EDITOR_RENDERER_ENABLED=${{ vars.NEXT_PUBLIC_MAIC_EDITOR_RENDERER_ENABLED }}
-            NEXT_PUBLIC_MAIC_PLAYBACK_RENDERER_ENABLED=${{ vars.NEXT_PUBLIC_MAIC_PLAYBACK_RENDERER_ENABLED }}
             NEXT_PUBLIC_PI_CHAT_ENABLED=${{ vars.NEXT_PUBLIC_PI_CHAT_ENABLED }}
             NEXT_PUBLIC_COURSEWARE_REFERENCE_ENABLED=${{ vars.NEXT_PUBLIC_COURSEWARE_REFERENCE_ENABLED }}
             NEXT_PUBLIC_SHOW_VOCATIONAL_TEST_UI=${{ vars.NEXT_PUBLIC_SHOW_VOCATIONAL_TEST_UI }}
             NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=${{ vars.NEXT_PUBLIC_ENABLE_VIDEO_EXPORT }}
             NEXT_PUBLIC_VIDEO_EXPORT_CTA_DESTINATION=${{ vars.NEXT_PUBLIC_VIDEO_EXPORT_CTA_DESTINATION }}
-            NEXT_PUBLIC_ENABLE_PPTX_IMPORT=${{ vars.NEXT_PUBLIC_ENABLE_PPTX_IMPORT }}
             NEXT_PUBLIC_WORKBENCH_ENABLED=${{ vars.NEXT_PUBLIC_WORKBENCH_ENABLED }}
             NEXT_PUBLIC_PRO_WORKBENCH_ENABLED=${{ vars.NEXT_PUBLIC_PRO_WORKBENCH_ENABLED }}
 

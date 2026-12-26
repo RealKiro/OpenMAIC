@@ -1,5 +1,12 @@
 services:
   openmaic:
+    # Default to this fork's prebuilt GHCR image. `docker compose up` uses an
+    # existing local image, otherwise pulls this tag; if the pull fails, Compose
+    # falls back to the build below. Run `docker compose pull` for the newest
+    # `latest`, or set OPENMAIC_IMAGE to pin a sha-<commit> tag. Explicit local
+    # builds still work with `docker compose up --build`.
+    image: ${OPENMAIC_IMAGE:-ghcr.io/realkiro/openmaic:latest}
+    pull_policy: ${OPENMAIC_PULL_POLICY:-missing}
     build: &app-build
       context: .
       args:
@@ -73,7 +80,7 @@ services:
 
   # The Runtime in a container of its own. `openmaic` runs one next to the web
   # server, unless OPENMAIC_RUNTIME_URL is set. Opt-in: set these in .env.local,
-  # then `docker compose --profile runtime up --build`.
+  # then `docker compose --profile runtime up -d`.
   #
   #   OPENMAIC_RUNTIME_URL=http://runtime:4000
   #   OPENMAIC_RUNTIME_SERVICE_KEY=   # the output of: openssl rand -base64 48
@@ -83,6 +90,8 @@ services:
   runtime:
     profiles:
       - runtime
+    image: ${OPENMAIC_IMAGE:-ghcr.io/realkiro/openmaic:latest}
+    pull_policy: ${OPENMAIC_PULL_POLICY:-missing}
     build: *app-build
     command: ['node', '--enable-source-maps', 'runtime/run.mjs']
     env_file: *app-env-file

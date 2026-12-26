@@ -298,10 +298,26 @@ pnpm build && pnpm start
 ```bash
 cp .env.example .env.local
 # 编辑 .env.local 填入你的 API Key，然后：
-docker compose up --build
+docker compose pull && docker compose up -d
 ```
 
 打开 **http://localhost:3000**。整套服务是两个容器：应用和 PostgreSQL。课程、生成的媒体和运行时会话保存在命名卷 `openmaic-postgres` 与 `openmaic-data` 中，`docker compose down` 和重新构建后依然保留；`docker compose down -v` 会删除它们。如需用 `openmaic.yml` 配置模型，请从 `openmaic.example.yml` 复制出该文件，并取消 `docker-compose.yml` 中对应挂载行的注释；否则启动后在模型设置里接入模型服务即可。
+
+#### 从 GHCR 拉取预构建镜像
+
+推送到 `main` 和 `v*` 标签时，[`Publish main image to GHCR`](.github/workflows/publish-ghcr.yml) 工作流会构建并推送镜像。本 fork 发布到：
+
+```bash
+docker pull ghcr.io/realkiro/openmaic:latest
+```
+
+`docker-compose.yml` 默认使用该镜像（`OPENMAIC_IMAGE`，默认 `ghcr.io/realkiro/openmaic:latest`），本地不存在时会从 GHCR 拉取。更新 Compose 部署到最新构建：
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+仍需本地构建时执行 `docker compose up -d --build`；`DEBIAN_MIRROR`、`NPM_REGISTRY`、`NEXT_PUBLIC_*` 等构建期变量只对本地构建生效，GHCR 镜像使用仓库 Actions Variables 中配置的值。每次构建还会有 `sha-<commit>` 标签，可用 `OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>` 固定版本。镜像包若为私有，先执行 `docker login ghcr.io -u <账号>`（令牌需 `read:packages` 权限）。
 
 Compose 文件默认是**个人安装**：以[单用户模式](#服务端持久化postgresql)运行（所有浏览器看到同一个课程库），且只监听 `127.0.0.1:3000`。要让其他机器访问，请先加上保护：
 
@@ -310,7 +326,7 @@ Compose 文件默认是**个人安装**：以[单用户模式](#服务端持久�
 3. 发布到网络地址：
 
    ```bash
-   OPENMAIC_PUBLISH_ADDRESS=0.0.0.0 docker compose up -d --build
+   OPENMAIC_PUBLISH_ADDRESS=0.0.0.0 docker compose up -d
    ```
 
 `OPENMAIC_PUBLISH_ADDRESS`、`OPENMAIC_PORT` 和 `PERSISTENCE_POSTGRES_PASSWORD` 来自 shell 或 `docker-compose.yml` 旁边的 `.env` 文件，而不是 `.env.local`。覆盖 Compose 默认值、轮换数据库密码以及完整的升级说明见 [Hosting and identity](packages/docs/content/docs/hosting.mdx#docker-compose-as-a-personal-installation)（英文）。

@@ -354,26 +354,26 @@ differences. The commands are for PowerShell, including the Windows PowerShell
 ```bash
 cp .env.example .env.local
 # Edit .env.local with your API keys, then:
-docker compose up --build
+docker compose pull && docker compose up -d
 ```
 
 Open **http://localhost:3000**. The stack is two containers, the app and PostgreSQL. Courses, generated media and runtime sessions live in the named volumes `openmaic-postgres` and `openmaic-data`, which survive `docker compose down` and rebuilds; `docker compose down -v` deletes them. To configure models with `openmaic.yml`, create it from `openmaic.example.yml` and uncomment its mount in `docker-compose.yml`; otherwise connect a model service in the model settings once the app is running.
 
 #### Prebuilt image from GHCR
 
-Pushes to `main` and `v*` tags publish a production image through the [`Publish main image to GHCR`](.github/workflows/publish-ghcr.yml) workflow. The canonical image from upstream is:
+Pushes to `main` and `v*` tags publish a production image through the [`Publish main image to GHCR`](.github/workflows/publish-ghcr.yml) workflow. This fork publishes to:
 
 ```bash
-docker pull ghcr.io/thu-maic/openmaic:latest
+docker pull ghcr.io/realkiro/openmaic:latest
 ```
 
-The workflow derives the image name from the repository it runs in, so a fork publishes to and is pulled from its own namespace instead:
+`docker-compose.yml` defaults to that image (`OPENMAIC_IMAGE`, default `ghcr.io/realkiro/openmaic:latest`) and pulls it when it is not present locally. To update a Compose deployment to the newest build:
 
 ```bash
-docker pull ghcr.io/<your-account>/<your-repository>:latest
+docker compose pull && docker compose up -d
 ```
 
-Every build also gets a `sha-<commit>` tag, and `v*` tags are published under the same version string. If the package is private, run `docker login ghcr.io -u <your-account>` with a token that has `read:packages`. The runtime configuration is the same as for a locally built image (see the [Deployment guide](packages/docs/content/docs/deployment.mdx)).
+To build from the checkout instead, run `docker compose up -d --build`; build-time variables (`DEBIAN_MIRROR`, `NPM_REGISTRY`, `NEXT_PUBLIC_*`) apply only to that local build, while the GHCR image uses the repository Variables configured for the workflow. The workflow derives the image name from `github.repository`, so another fork publishes to `ghcr.io/<owner>/<repo>:latest`. Every build also gets a `sha-<commit>` tag, `v*` tags are published under the same version string, and `OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>` pins a Compose deployment to one build. If the package is private, run `docker login ghcr.io -u <your-account>` with a token that has `read:packages`. The runtime configuration is the same as for a locally built image (see the [Deployment guide](packages/docs/content/docs/deployment.mdx)).
 
 The Compose file is a **personal installation**: it runs in [single-user mode](#server-backed-persistence-postgresql) (every browser sees one shared library) and listens on `127.0.0.1:3000` only. To serve other machines, protect it first:
 
@@ -382,7 +382,7 @@ The Compose file is a **personal installation**: it runs in [single-user mode](#
 3. Publish on the network address:
 
    ```bash
-   OPENMAIC_PUBLISH_ADDRESS=0.0.0.0 docker compose up -d --build
+   OPENMAIC_PUBLISH_ADDRESS=0.0.0.0 docker compose up -d
    ```
 
 `OPENMAIC_PUBLISH_ADDRESS`, `OPENMAIC_PORT` and `PERSISTENCE_POSTGRES_PASSWORD` come from your shell or a `.env` file next to `docker-compose.yml`, not from `.env.local`. Overriding the Compose defaults, rotating the database password and the full upgrade notes are in [Hosting and identity](packages/docs/content/docs/hosting.mdx#docker-compose-as-a-personal-installation).
