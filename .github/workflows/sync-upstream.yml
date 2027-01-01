@@ -1,0 +1,71 @@
+name: Sync upstream and publish
+
+# Runs daily at 06:00 Beijing time (cron is UTC: 22:00 UTC = 06:00 +08:00).
+#
+# 1. Fetches upstream (THU-MAIC/OpenMAIC) and merges it into main.
+#    - No new upstream commits: nothing to merge; an extra GHCR build is still
+#      dispatched so the daily image is refreshed (no-op unless base layers change).
+#    - Merge succeeds and pushes: the "Publish main image to GHCR" workflow
+#      fires from the push itself; the explicit dispatch below is skipped.
+#    - Merge conflicts: the merge is aborted, the run fails in the Actions tab,
+#      and manual resolution in a local clone is required.
+#
+# No extra secret is needed: GITHUB_TOKEN with contents:write can push to the
+# fork it belongs to and call a workflow in the same repository.
+
+on:
+  schedule:
+    - cron: "0 22 * * *"   # 06:00 Asia/Shanghai daily
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      pushed: ${{ steps.merge.outputs.pushed }}
+    steps:
+      - name: Check out main with full history
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Add upstream remote and fetch
+        run: |
+          git remote add upstream https://github.com/THU-MAIC/OpenMAIC.git
+          git fetch upstream main --tags --prune
+
+      - name: Merge upstream/main and push
+        id: merge
+        run: |
+          set -euo pipefail
+          echo "pushed=false" >> "$GITHUB_OUTPUT"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main; nothing to merge."
+            exit 0
+          fi
+          if ! git merge upstream/main --no-edit; then
+            echo "::error::Upstream merge has conflicts. Aborted; resolve manually in a local clone."
+            git merge --abort || true
+            exit 1
+          fi
+          git push origin main
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      # A push to main triggers publish-ghcr.yml on its own. Dispatch an extra
+      # build only on no-op days so the image is refreshed daily regardless.
+      - name: Dispatch GHCR build on no-op days
+        if: steps.merge.outputs.pushed == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run publish-ghcr.yml --ref main --repo "$GITHUB_REPOSITORY"
+
