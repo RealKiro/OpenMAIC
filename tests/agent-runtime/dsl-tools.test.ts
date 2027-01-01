@@ -407,6 +407,40 @@ describe('patch_stage', () => {
     expect(await edit('/content/projectV3/assetId', 'ast_other')).toMatchObject({ isError: true });
     expect(current.get().scenes[0]!.content).toEqual(scene.content);
   });
+  it('fills a requested publisher before checking and saving a replacement exactly once', async () => {
+    const current = state();
+    const checkInteractiveRuntime = vi.fn(async (_scene: Scene) => []);
+    const patch = tool(
+      buildDslCourseTools({
+        store: current.store,
+        stageAccess: async () => OWNED,
+        onCheckpoint: vi.fn(),
+        checkInteractiveRuntime,
+      }),
+      'patch_stage',
+    );
+    const params = {
+      target: '/scenes/scene_widget',
+      intent: 'Replace interactive HTML',
+      ops: [
+        {
+          op: 'set',
+          path: '/content/html',
+          value:
+            '<!doctype html><script>function render(){publishState({summary:"Ready",state:{}})}</script><main id="experiment">Ready</main>',
+        },
+      ],
+    };
+    await patch.execute('replace', params);
+    const checked = checkInteractiveRuntime.mock.calls[0]![0];
+    expect(checked.content).toMatchObject({
+      html: expect.stringContaining('function publishState(observation)'),
+    });
+    expect(current.get().scenes.find((s) => s.id === checked.id)?.content).toEqual(checked.content);
+    await patch.execute('repeat', params);
+    expect(checkInteractiveRuntime).toHaveBeenCalledTimes(1);
+  });
+
   it('checks candidate HTML and action edits, keeping a timed-out check advisory', async () => {
     const current = state();
     const original = current.get().scenes.find(({ id }) => id === 'scene_widget');
@@ -2766,8 +2800,6 @@ it('list_course_issues and read_stage / patch_stage work with a plain nanoid sce
 // ── list_course_issues marks generating media ─────────────────────────────
 
 it('list_course_issues marks media-not-generated as generating while a job is running', async () => {
-  const { registerPendingMedia, clearPendingMediaTasks } =
-    await import('@/lib/server/agent-runtime/pending-media');
   const ref = 'gen_vid_test123';
   const elemId = 'el-video';
   const videoScene: Scene = {
@@ -2802,19 +2834,22 @@ it('list_course_issues marks media-not-generated as generating while a job is ru
     createdAt: 0,
     updatedAt: 0,
   } as unknown as Scene;
-  registerPendingMedia({ ref, type: 'video', stageId: 'stage-test' });
-  try {
-    const current = state(course([videoScene]));
-    const list = tool(dslTools(current.store), 'list_course_issues');
-    const result = await list.execute('list-vid', {});
-    expect(result).not.toHaveProperty('isError');
-    const listed = JSON.parse((result as { content: Array<{ text: string }> }).content[0]!.text);
-    expect(listed.issues).toHaveLength(1);
-    expect(listed.issues[0].kind).toBe('media-not-generated');
-    expect(listed.issues[0].note).toBe('generating');
-  } finally {
-    clearPendingMediaTasks();
-  }
+  const current = state(course([videoScene]));
+  const list = tool(
+    buildDslCourseTools({
+      store: current.store,
+      stageAccess: async () => OWNED,
+      onCheckpoint: () => undefined,
+      readVideos: async () => new Map([[ref, 'generating' as const]]),
+    }),
+    'list_course_issues',
+  );
+  const result = await list.execute('list-vid', {});
+  expect(result).not.toHaveProperty('isError');
+  const listed = JSON.parse((result as { content: Array<{ text: string }> }).content[0]!.text);
+  expect(listed.issues).toHaveLength(1);
+  expect(listed.issues[0].kind).toBe('media-not-generated');
+  expect(listed.issues[0].note).toBe('generating');
 });
 
 describe('patch_stage sizing authority', () => {

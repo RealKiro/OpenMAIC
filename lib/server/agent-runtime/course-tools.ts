@@ -97,6 +97,10 @@ export interface CheckpointInfo {
 }
 
 export interface CourseToolDeps {
+  readVideos?: (
+    stageId: string,
+    refs: string[],
+  ) => Promise<Map<string, 'generating' | { src: string; poster?: string }>>;
   /** The owner-bound document store of the run's session owner. */
   store: CourseStore;
   /**
@@ -116,6 +120,8 @@ export interface CourseToolDeps {
    * allocated in this owner's asset partition.
    */
   ownerId?: string;
+  /** Resolve the author again when a project run outlives an account claim. */
+  currentOwner?: () => Promise<string>;
   /** Guard project draft transactions with the same session lease as document writes. */
   projectFence?: (tx: Queryable) => Promise<void>;
   supportsVision?: boolean;

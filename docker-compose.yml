@@ -1,10 +1,24 @@
 services:
   openmaic:
-    # GHCR-only: this service has no build section. `latest` tracks main; pin
-    # a build with OPENMAIC_IMAGE=ghcr.io/realkiro/openmaic:sha-<commit>, or
-    # set OPENMAIC_PULL_POLICY=missing to reuse the already-pulled local image.
-    image: ${OPENMAIC_IMAGE:-ghcr.io/realkiro/openmaic:latest}
-    pull_policy: ${OPENMAIC_PULL_POLICY:-always}
+    build: &app-build
+      context: .
+      args:
+        - DEBIAN_MIRROR=${DEBIAN_MIRROR:-}
+        - NPM_REGISTRY=${NPM_REGISTRY:-}
+        - INTERACTIVE_ASSET_BASE_URL=${INTERACTIVE_ASSET_BASE_URL:-}
+        # NEXT_PUBLIC_* values are compiled into the browser bundle. Empty values
+        # follow each feature's documented default; explicit build-time overrides
+        # can be supplied on the command line.
+        # env_file below does not feed build args.
+        - ALLOWED_FRAME_ANCESTORS=${ALLOWED_FRAME_ANCESTORS:-}
+        - NEXT_PUBLIC_MAIC_EDITOR_ENABLED=${NEXT_PUBLIC_MAIC_EDITOR_ENABLED:-}
+        - NEXT_PUBLIC_PI_CHAT_ENABLED=${NEXT_PUBLIC_PI_CHAT_ENABLED:-}
+        - NEXT_PUBLIC_COURSEWARE_REFERENCE_ENABLED=${NEXT_PUBLIC_COURSEWARE_REFERENCE_ENABLED:-}
+        - NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=${NEXT_PUBLIC_ENABLE_VIDEO_EXPORT:-}
+        - NEXT_PUBLIC_VIDEO_EXPORT_CTA_DESTINATION=${NEXT_PUBLIC_VIDEO_EXPORT_CTA_DESTINATION:-}
+        - NEXT_PUBLIC_WORKBENCH_ENABLED=${NEXT_PUBLIC_WORKBENCH_ENABLED:-}
+        # Previous name of NEXT_PUBLIC_WORKBENCH_ENABLED, still read for one release.
+        - NEXT_PUBLIC_PRO_WORKBENCH_ENABLED=${NEXT_PUBLIC_PRO_WORKBENCH_ENABLED:-}
     # Published on loopback by default: the single-user owner (see
     # docker-compose.defaults.env) serves one course library to every request,
     # so only this machine should reach it. To publish on the network, set
@@ -58,7 +72,7 @@ services:
 
   # The Runtime in a container of its own. `openmaic` runs one next to the web
   # server, unless OPENMAIC_RUNTIME_URL is set. Opt-in: set these in .env.local,
-  # then `docker compose --profile runtime up -d`.
+  # then `docker compose --profile runtime up --build`.
   #
   #   OPENMAIC_RUNTIME_URL=http://runtime:4000
   #   OPENMAIC_RUNTIME_SERVICE_KEY=   # the output of: openssl rand -base64 48
@@ -68,8 +82,7 @@ services:
   runtime:
     profiles:
       - runtime
-    image: ${OPENMAIC_IMAGE:-ghcr.io/realkiro/openmaic:latest}
-    pull_policy: ${OPENMAIC_PULL_POLICY:-always}
+    build: *app-build
     command: ['node', '--enable-source-maps', 'runtime/run.mjs']
     env_file: *app-env-file
     depends_on: *app-depends-on
@@ -169,6 +182,7 @@ services:
       # per-user identity (see render-service/README.md).
       - RENDER_MAX_JOBS_PER_USER=0
       - RENDER_PREVIEW_TIMEOUT_MS=${RENDER_PREVIEW_TIMEOUT_MS:-20000}
+      - RENDER_PREVIEW_WAIT_MS=${RENDER_PREVIEW_WAIT_MS:-2000}
       - RENDER_INTERACTIVE_RUNTIME_WAIT_MS=${RENDER_INTERACTIVE_RUNTIME_WAIT_MS:-2000}
       - INTERACTIVE_ASSET_BASE_URL=${INTERACTIVE_ASSET_BASE_URL:-}
       # Separate Chromium capacity: previews can run alongside a video export.

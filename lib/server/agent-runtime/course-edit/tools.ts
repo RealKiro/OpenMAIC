@@ -4,7 +4,8 @@ import type { AgentTool } from '@earendil-works/pi-agent-core';
 
 import type { PPTElement } from '@openmaic/dsl';
 import type { AppDocumentOutline } from '@/lib/document-store/persistence-types';
-import type { PBLProjectV2 } from '@/lib/pbl/v2/types';
+import { isRunnablePBLProjectV2, type PBLProjectV2 } from '@/lib/pbl/v2/types';
+import { pblSceneAsPersisted } from '@/lib/pbl/v2/runtime/persisted-scene';
 import type { Action } from '@/lib/types/action';
 import type {
   InteractiveContent,
@@ -31,10 +32,13 @@ import {
   assignMissingActionIds,
   clearUnverifiedSpeechAudio,
   findDuplicateActionIds,
+  interactiveScriptSyntaxError,
   isIncompleteInteractiveContent,
   validationError,
 } from '../dsl-tools';
-import { reconcileSettledSlideVideoPlaceholders } from '../generate-video';
+import { sceneMediaPlaceholders } from '@/lib/media/generated-media-references';
+import { reconcileSettledSlideVideoPlaceholders, reconcileWrittenVideos } from '../generate-video';
+import { installInteractivePublisher } from '@openmaic/generation';
 import { interactiveRuntimeFeedback } from '../interactive-runtime';
 import {
   describeNarrationVoice,
@@ -116,7 +120,6 @@ function withInferredInsert(args: unknown): Static<typeof DeckParams> {
 
 function buildInsertedScene(
   blank: Scene,
-  stageId: string,
   rawContent: unknown,
   rawActions: unknown,
 ):
@@ -274,11 +277,7 @@ function buildInsertedScene(
           error: `edit_deck insert rejected: ${canvasIssues.join('; ')}`,
         };
       }
-      const reconciledCanvas = reconcileSettledSlideVideoPlaceholders(
-        stageId,
-        candidateCanvas as SlideContent['canvas'],
-      );
-      candidate.content = { type: 'slide', canvas: reconciledCanvas };
+      candidate.content = { type: 'slide', canvas: candidateCanvas as SlideContent['canvas'] };
     } else {
       if (rawContent.type !== undefined && rawContent.type !== candidate.type) {
         return {
@@ -305,8 +304,7 @@ function buildInsertedScene(
         ) {
           return {
             ok: false,
-            error:
-              'edit_deck insert rejected: /content: pbl content requires projectV2 or projectConfig',
+            error: 'edit_deck insert rejected: /content: pbl content requires projectV2',
           };
         }
         const nextPbl = { ...structuredClone(rawContent), type: 'pbl' } as Record<string, unknown>;
@@ -381,18 +379,26 @@ function buildInsertedScene(
       error: `edit_deck insert rejected: resulting scene fails structure validation (${issue})`,
     };
   }
-  if (
-    rawContent !== undefined &&
-    candidate.type === 'interactive' &&
-    isIncompleteInteractiveContent(candidate.content)
-  ) {
-    return {
-      ok: false,
-      error:
-        'edit_deck insert rejected: interactive content must provide complete HTML or a URL, not an empty value, placeholder, or DOCTYPE alone.',
-    };
+  if (rawContent !== undefined && candidate.type === 'interactive') {
+    if (isIncompleteInteractiveContent(candidate.content)) {
+      return {
+        ok: false,
+        error:
+          'edit_deck insert rejected: interactive content must provide complete HTML or a URL, not an empty value, placeholder, or DOCTYPE alone.',
+      };
+    }
+    const syntaxError = interactiveScriptSyntaxError(candidate.content);
+    if (syntaxError) {
+      return {
+        ok: false,
+        error: `edit_deck insert rejected: interactive HTML has ${syntaxError}. Fix the script syntax and insert again.`,
+      };
+    }
   }
 
+  if (candidate.type === 'interactive' && candidate.content.html) {
+    candidate.content.html = installInteractivePublisher(candidate.content.html);
+  }
   return { ok: true, scene: candidate, addedElements };
 }
 
@@ -604,9 +610,19 @@ export function buildCourseAudioAndDeckTools(deps: CourseToolDeps): AgentTool<ne
         let addedElements: AddedSlideElementSummary[] = [];
         let runtimeFeedback = '';
         if (params.content !== undefined || params.actions !== undefined) {
-          const built = buildInsertedScene(blank, params.stageId, params.content, params.actions);
+          const built = buildInsertedScene(blank, params.content, params.actions);
           if (!built.ok) return result(built.error, { error: 'invalid-insert-payload' }, true);
           created = built.scene;
+          if (created.content.type === 'slide' && deps.readVideos) {
+            const videos = await deps.readVideos(params.stageId, [
+              ...sceneMediaPlaceholders(created),
+            ]);
+            created.content.canvas = reconcileSettledSlideVideoPlaceholders(
+              params.stageId,
+              created.content.canvas,
+              videos,
+            );
+          }
           const gaps =
             deps.directPageAuthoring && params.content !== undefined
               ? pageContentGaps(created)
@@ -617,6 +633,16 @@ export function buildCourseAudioAndDeckTools(deps: CourseToolDeps): AgentTool<ne
               { error: 'incomplete-page', gaps },
               true,
             );
+          }
+          if (params.content !== undefined && created.content.type === 'pbl') {
+            if (!isRunnablePBLProjectV2(created.content.projectV2)) {
+              return result(
+                'A project needs an instructor and runnable tasks.',
+                { error: 'invalid-insert-payload' },
+                true,
+              );
+            }
+            created = pblSceneAsPersisted(created);
           }
           addedElements = built.addedElements;
           const shouldCheckRuntime =
@@ -648,6 +674,12 @@ export function buildCourseAudioAndDeckTools(deps: CourseToolDeps): AgentTool<ne
           };
         });
         if (!written) return result('No course document yet. Call create_stage first.', {}, true);
+        await reconcileWrittenVideos(
+          deps,
+          params.stageId,
+          [...sceneMediaPlaceholders(created)],
+          signal,
+        );
         const pages = written.scenes;
         // The structural check of the active skill runs after every page that
         // lands with its content, whichever tool wrote it.

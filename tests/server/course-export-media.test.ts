@@ -1,5 +1,10 @@
+import { legacyPBLSceneFixture } from '@/tests/fixtures/pbl-v1-scene';
+import { resolvePBLContent, upgradeLegacyPBLConfigToProjectV2 } from '@/lib/pbl/legacy/read';
+import { importedDocument } from '@/lib/import/classroom-archive';
 import { describe, expect, it, vi } from 'vitest';
+import * as linked from '@/lib/server/course-export/public-files';
 import * as proxy from '@/lib/server/proxy-fetch';
+import { DOMParser } from 'linkedom';
 import JSZip from 'jszip';
 import type { ExportContext } from '@/lib/server/course-export/runner';
 import { interactivePages } from '@/lib/server/course-export/interactive';
@@ -17,12 +22,17 @@ vi.mock('@/lib/server/course-export/assets', () => ({
   }),
 }));
 
-function context(elements: unknown[], actions: unknown[] = [], background?: unknown) {
+function context(
+  elements: unknown[],
+  actions: unknown[] = [],
+  background?: unknown,
+  slideId = 'slide',
+  size = { viewportSize: 960, viewportRatio: 9 / 16 },
+) {
   const canvas = {
-    id: 'slide',
+    id: slideId,
     background,
-    viewportSize: 960,
-    viewportRatio: 9 / 16,
+    ...size,
     elements,
     theme: { fontName: 'Arial', fontColor: '#000', backgroundColor: '#fff', themeColors: ['#000'] },
   };
@@ -52,6 +62,67 @@ async function deckOf(chunks: Uint8Array[], inPack: boolean) {
 }
 
 describe('media in course exports', () => {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="16" fill="red"/></svg>';
+  it.each([powerPoint, resourcePack])('uses the saved canvas and CSS font in %s', async (make) => {
+    const ctx = context(
+      [
+        {
+          id: 'label',
+          type: 'text',
+          left: 960,
+          top: 640,
+          width: 320,
+          height: 128,
+          rotate: 0,
+          content:
+            '<p style="font-family: &quot;A &amp; B&quot;, serif; font-size: 32px">Label</p>',
+        },
+      ],
+      [],
+      undefined,
+      'slide',
+      { viewportSize: 1280, viewportRatio: 0.6 },
+    );
+    const chunks = [];
+    for await (const part of make(ctx)) chunks.push(part);
+    const zip = await deckOf(chunks, make === resourcePack);
+    expect(await zip.file('ppt/presentation.xml')!.async('string')).toContain(
+      '<p:sldSz cx="9144000" cy="5486400"/>',
+    );
+    const xml = await zip.file('ppt/slides/slide1.xml')!.async('string');
+    expect(xml).toContain('<a:off x="6858000" y="4572000"/>');
+    expect(xml).toContain('<a:ext cx="2286000" cy="914400"/>');
+    expect(xml).toContain('typeface="A &amp; B"');
+    expect(xml).toContain('sz="1800"');
+  });
+
+  it.each([
+    ['cover', 'image/svg+xml; charset=utf-8'],
+    ['cover.svg', ''],
+    ['cover.SVG?v=1', 'application/octet-stream'],
+  ])('embeds a fetched SVG background and its preview for %s (%s)', async (path, type) => {
+    const src = `https://example.test/${path}`;
+    const files = vi.spyOn(linked, 'publicFiles').mockReturnValue({
+      fetch: async () =>
+        new Response(Buffer.from(svg), {
+          headers: type ? { 'Content-Type': type } : {},
+        }),
+      close: () => {},
+    });
+    try {
+      const ctx = context([], [], { type: 'image', image: { src, size: 'cover' } });
+      const chunks = [];
+      for await (const part of powerPoint(ctx)) chunks.push(part);
+      const zip = await deckOf(chunks, false);
+      expect(await zip.file(/\.svg$/)[0]!.async('string')).toBe(svg);
+      const png = await zip.file(/\.png$/)[0]!.async('uint8array');
+      expect(png.slice(0, 8)).toEqual(Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10));
+    } finally {
+      files.mockRestore();
+    }
+  });
+
   const video = {
     id: 'v',
     type: 'video',
@@ -375,9 +446,88 @@ describe('media in course exports', () => {
     expect(slide).toContain('<p:bg>');
   });
 
+  it.each([powerPoint, resourcePack])(
+    'keeps picture and link relationships distinct in %s',
+    async (make) => {
+      const vector = 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
+      const png =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKAQMAAAC3/F3+AAAAA1BMVEVGgrQW1EH0AAAAC0lEQVQI12NgwAcAAB4AAW6FRzIAAAAASUVORK5CYII=';
+      const image = { type: 'image', top: 100, width: 80, height: 80, rotate: 0 };
+      const next = { type: 'slide', target: 'next' };
+      const web = { type: 'web', target: 'https://example.org/lesson' };
+      const ctx = context([
+        { ...image, id: 'svg-slide', left: 40, src: vector, link: next },
+        { ...image, id: 'png-web', left: 160, src: png, link: web },
+        {
+          ...image,
+          id: 'text',
+          type: 'text',
+          left: 280,
+          content: '<p>Next</p>',
+          link: next,
+          defaultFontName: 'Arial',
+          defaultColor: '#000000',
+        },
+        { ...image, id: 'svg-web', left: 400, src: vector, link: web },
+        { ...image, id: 'png-slide', left: 520, src: png, link: next },
+        { ...video, top: 100, left: 640, src: 'data:video/mp4;base64,AQID', poster: png },
+      ]);
+      const second = context([], [], undefined, 'next').source.scenes[0]!;
+      const chunks = [];
+      for await (const chunk of make({
+        ...ctx,
+        source: { ...ctx.source, scenes: [...ctx.source.scenes, { ...second, id: 'second' }] },
+      }))
+        chunks.push(chunk);
+      const zip = await deckOf(chunks, make === resourcePack);
+      const parse = async (path: string) =>
+        new DOMParser().parseFromString(await zip.file(path)!.async('string'), 'text/xml');
+      const slide = await parse('ppt/slides/slide1.xml');
+      async function relationships(number: number) {
+        const rels = await parse(`ppt/slides/_rels/slide${number}.xml.rels`);
+        const entries = Array.from(rels.getElementsByTagName('Relationship'));
+        const ids = entries.map((rel) => rel.getAttribute('Id'));
+        expect(new Set(ids).size).toBe(ids.length);
+        return entries;
+      }
+      const entries = await relationships(1);
+      await relationships(2);
+
+      const office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
+      function references(tag: string, attr: string) {
+        return Array.from(slide.getElementsByTagName(tag))
+          .filter((node) => node.getAttribute('action') !== 'ppaction://media')
+          .map((node) => {
+            const id = node.getAttribute(attr);
+            const rel = entries.find((entry) => entry.getAttribute('Id') === id);
+            return [
+              rel?.getAttribute('Type'),
+              rel?.getAttribute('Target'),
+              rel?.getAttribute('TargetMode'),
+            ];
+          });
+      }
+      const picture = (name: string) => [office + 'image', '../media/image-1-' + name, null];
+      expect(references('a:blip', 'r:embed')).toEqual([
+        picture('1.png'),
+        picture('3.png'),
+        picture('4.png'),
+        picture('6.png'),
+        picture('9.png'),
+      ]);
+      expect(references('asvg:svgBlip', 'r:embed')).toEqual([picture('2.svg'), picture('5.svg')]);
+      const jump = [office + 'slide', 'slide2.xml', null];
+      const url = [office + 'hyperlink', web.target, 'External'];
+      expect(references('a:hlinkClick', 'r:id')).toEqual([jump, url, jump, url, jump]);
+      const clip = '../media/media-1-7.mp4';
+      expect(references('a:videoFile', 'r:link')).toEqual([[office + 'video', clip, null]]);
+      expect(references('p14:media', 'r:embed')).toEqual([
+        ['http://schemas.microsoft.com/office/2007/relationships/media', clip, null],
+      ]);
+    },
+  );
+
   it('preserves inline pictures and renders an SVG preview from its source', async () => {
-    const svg =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="16" fill="red"/></svg>';
     const image = { type: 'image', left: 0, top: 0, width: 40, height: 40, rotate: 0 };
     const file = powerPoint(
       context([
@@ -418,6 +568,63 @@ describe('media in course exports', () => {
     const zip = await JSZip.loadAsync(Buffer.concat(chunks));
     expect(zip.file(/^ppt\/media\/.*\.mp4$/)).toHaveLength(1);
     expect(await zip.file(/^ppt\/media\/.*\.png$/)[0]!.async('string')).toBe('\x01\x02\x03');
+  });
+
+  it('transfers the design without either copy of learner work on export or legacy import', async () => {
+    const source = legacyPBLSceneFixture;
+    if (source.type !== 'pbl') throw new Error('expected a project');
+    const resolved = resolvePBLContent(source.content);
+    if (resolved.kind !== 'legacy') throw new Error('expected legacy course');
+    const projectV2 = upgradeLegacyPBLConfigToProjectV2(resolved.projectConfig);
+    Object.assign(projectV2, {
+      submissions: [{ content: 'private answer' }],
+      evaluations: [{ score: 95 }],
+      pendingTaskCompletion: { reason: 'ready' },
+      runtimeResetEpoch: 3,
+    });
+    const ctx = context([]);
+    const page = { ...source, content: { ...source.content, projectV2 } };
+    const pages = interactivePages(ctx.ownerId, ctx.signal);
+    try {
+      const { manifest } = await courseSnapshot(
+        { ...ctx, source: { ...ctx.source, scenes: [page] } },
+        { find: async () => null, close() {} },
+        pages,
+        { playback: true },
+      );
+      // An old archive may still carry both the legacy mirror and live progress.
+      const older = { ...manifest, scenes: [{ ...manifest.scenes[0], content: page.content }] };
+      const imported = importedDocument(older, {
+        courseId: 'copy',
+        newId: () => 'fresh',
+        now: 9,
+        audio: { pathToId: new Map(), sourceRefToId: new Map() },
+        media: { refToNewId: new Map(), posterRefToNewId: new Map(), posterByMediaRef: new Map() },
+      });
+      expect(imported.scenes[0].id).toBe('fresh');
+      for (const scene of [manifest.scenes[0], imported.scenes[0]]) {
+        expect(scene.content).not.toHaveProperty('projectConfig');
+        expect(scene.content).toMatchObject({
+          projectV2: {
+            title: projectV2.title,
+            uiPhase: 'hero',
+            submissions: [],
+            evaluations: [],
+            threads: [{ messages: [] }],
+            milestones: [
+              { status: 'active', microtasks: [{ status: 'todo' }] },
+              { status: 'locked' },
+            ],
+          },
+        });
+        const wire = JSON.parse(JSON.stringify(scene.content));
+        expect(wire).not.toHaveProperty('projectV2.pendingTaskCompletion');
+        expect(wire).not.toHaveProperty('projectV2.runtimeResetEpoch');
+      }
+      expect(projectV2.submissions).toHaveLength(1);
+    } finally {
+      pages.close();
+    }
   });
 
   it('keeps the original file reader for legacy narration', async () => {

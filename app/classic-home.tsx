@@ -1,6 +1,14 @@
 'use client';
 
-import { useState, useEffect, useMemo, useRef, useDeferredValue, useCallback } from 'react';
+import {
+  useState,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useDeferredValue,
+  useCallback,
+} from 'react';
 import { useRouter } from 'next/navigation';
 import { motion, AnimatePresence } from 'motion/react';
 import {
@@ -117,7 +125,6 @@ import { ThumbnailSkeleton } from '@/components/discovery/thumbnail-skeleton';
 import { useNearViewport } from '@/lib/hooks/use-near-viewport';
 import { SpeechButton } from '@/components/audio/speech-button';
 import { useImportClassroom } from '@/lib/import/use-import-classroom';
-import { shouldShowVocationalTestUi } from '@/lib/config/feature-flags';
 import { InteractiveModeButton } from '@/components/generation/interactive-mode-button';
 import { useIsHidden, useWorkbenchShellExtensions } from '@/lib/workbench/shell-extensions';
 import { ErrorAction } from '@/components/error-action';
@@ -131,13 +138,11 @@ const INTERACTIVE_MODE_STORAGE_KEY = 'interactiveModeEnabled';
 interface FormState {
   requirement: string;
   interactiveMode: boolean;
-  vocationalTestMode: boolean;
 }
 
 const initialFormState: FormState = {
   requirement: '',
   interactiveMode: false,
-  vocationalTestMode: false,
 };
 
 /** The Classic home rendered at `/` when the workbench entry is off. */
@@ -191,7 +196,6 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
   // instead of staying invisible.
   const heroEnter = (classes: string) =>
     `animate-in fill-mode-both ease-out motion-reduce:animate-none ${classes}`;
-  const showVocationalTestUi = shouldShowVocationalTestUi();
   const [form, setForm] = useState<FormState>(initialFormState);
   const settingsHidden = useIsHidden('settings');
   const { classicHome: slots } = useWorkbenchShellExtensions();
@@ -200,6 +204,14 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
   const [settingsSection, setSettingsSection] = useState<
     import('@/lib/types/settings').SettingsSection | undefined
   >(undefined);
+  const [voiceSettingsError, setVoiceSettingsError] = useState(false);
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('settings') !== 'tts') return;
+    setSettingsSection('tts');
+    setSettingsOpen(true);
+    window.history.replaceState({}, '', window.location.pathname);
+  }, []);
 
   // Generation needs the course slots it resolves (outline, content, actions)
   // to name a model, whether or not the llm root does (the server's view;
@@ -315,6 +327,7 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
     }
   };
   const loadLibrary = () => Promise.all([loadClassrooms(), loadFolders()]);
+  const readLibrary = useEffectEvent(loadLibrary);
   useLibraryRecovery({
     failed: failedReads.courses || failedReads.folders,
     shown: coursesRead,
@@ -340,16 +353,26 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
     // Read sessionStorage on the client only (avoids SSR hydration mismatch).
     // Both reads resolve before flipping `hydrated`, so the hero layout does
     // not thrash as each lands independently.
-    void Promise.all([loadClassrooms(), loadFolders()]).finally(() => setHydrated(true));
+    void readLibrary().finally(() => setHydrated(true));
 
     // Courses can arrive in the background: an imported package, and what this
     // browser stored before persistence moved to the server.
-    const onLibraryChanged = () => {
-      void Promise.all([loadClassrooms(), loadFolders()]);
-    };
+    const onLibraryChanged = () => void readLibrary();
     window.addEventListener(LIBRARY_CHANGED_EVENT, onLibraryChanged);
 
+    // Returning to a tab can fire both events for the same visit.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onReturn = () => {
+      clearTimeout(timer);
+      if (!document.hidden) timer = setTimeout(onLibraryChanged, 200);
+    };
+    document.addEventListener('visibilitychange', onReturn);
+    window.addEventListener('focus', onReturn);
+
     return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onReturn);
+      window.removeEventListener('focus', onReturn);
       window.removeEventListener(LIBRARY_CHANGED_EVENT, onLibraryChanged);
     };
   }, [gateOpen]);
@@ -571,8 +594,9 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
     if (preparingGenerate) return;
     const version = materialNoticeVersion.current;
     const refusal = await courseMaterials.add(files);
-    if (version === materialNoticeVersion.current) {
-      setMaterialNotice(refusal ? materialMessage(refusal) : null);
+    // A successful attachment can share a selection with refused files.
+    if (refusal && version === materialNoticeVersion.current) {
+      setMaterialNotice(materialMessage(refusal));
     }
   };
 
@@ -593,6 +617,7 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
     }
 
     setError(null);
+    setVoiceSettingsError(false);
 
     // The set is frozen while the run starts (`preparingGenerate` makes add,
     // remove and Retry inert), from the ready materials in their order.
@@ -609,8 +634,7 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
       const run = await startClassicRun({
         requirement: form.requirement,
         materialIds,
-        interactive: form.vocationalTestMode ? true : form.interactiveMode,
-        taskEngine: form.vocationalTestMode,
+        interactive: form.interactiveMode,
         capabilities,
       });
       router.push(`/generation-preview?run=${encodeURIComponent(run.id)}`);
@@ -624,6 +648,9 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
               code: err instanceof RunApiError ? err.errorCode : undefined,
             },
       );
+      if (err instanceof RunApiError) {
+        setVoiceSettingsError(err.errorCode === 'QWEN_VC_RECLONE_REQUIRED');
+      }
     } finally {
       // Unfreeze the set once prep settles (navigation unmounts this page, so
       // this is normally a no-op on the way out).
@@ -1019,54 +1046,6 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
           </div>
         </div>
 
-        {showVocationalTestUi && (
-          <motion.div
-            initial={{ opacity: 0, y: -4 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.4 }}
-            className="mt-2 flex w-full justify-start px-1"
-          >
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={form.vocationalTestMode}
-                  onClick={() => updateForm('vocationalTestMode', !form.vocationalTestMode)}
-                  className={cn(
-                    'inline-flex h-7 items-center gap-2 rounded-full border px-2.5 text-[11px] font-medium transition-colors',
-                    form.vocationalTestMode
-                      ? 'border-cyan-400/70 bg-cyan-50 text-cyan-700 shadow-[0_0_10px_rgba(6,182,212,0.16)] dark:bg-cyan-950/40 dark:text-cyan-300'
-                      : 'border-border/70 bg-background/70 text-muted-foreground hover:border-cyan-300/60 hover:text-cyan-700 dark:hover:text-cyan-300',
-                  )}
-                >
-                  <span className="rounded-full bg-cyan-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-normal text-cyan-700 dark:bg-cyan-900/45 dark:text-cyan-300">
-                    测试功能
-                  </span>
-                  <Sparkles className="size-3.5" />
-                  <span>职教任务</span>
-                  <span
-                    className={cn(
-                      'relative h-3.5 w-6 rounded-full transition-colors',
-                      form.vocationalTestMode ? 'bg-cyan-500' : 'bg-muted-foreground/25',
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        'absolute left-0.5 top-0.5 size-2.5 rounded-full bg-white transition-transform',
-                        form.vocationalTestMode ? 'translate-x-2.5' : 'translate-x-0',
-                      )}
-                    />
-                  </span>
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom" className="text-xs">
-                从当前输入框提交职教实操训练测试
-              </TooltipContent>
-            </Tooltip>
-          </motion.div>
-        )}
-
         {/* ── Error ── */}
         <AnimatePresence>
           {error && (
@@ -1083,6 +1062,18 @@ export function ClassicHomePage({ maxDocumentBytes }: { maxDocumentBytes: number
                 />
                 <p className="min-w-0 break-words text-sm">{error.text}</p>
               </div>
+              {voiceSettingsError && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsSection('tts');
+                    setSettingsOpen(true);
+                  }}
+                  className="shrink-0 text-sm font-medium text-destructive underline"
+                >
+                  {t('settings.title')}
+                </button>
+              )}
               <ErrorAction code={error.code} onRetry={handleGenerate} />
             </motion.div>
           )}

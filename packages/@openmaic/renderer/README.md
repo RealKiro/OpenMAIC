@@ -1,6 +1,6 @@
 # @openmaic/renderer
 
-React component for rendering PPTist-style `Slide` JSON. Extracted from [OpenMAIC](https://github.com/THU-MAIC/OpenMAIC).
+React component for rendering [OpenMAIC](https://github.com/THU-MAIC/OpenMAIC) `Slide` JSON.
 
 > `@openmaic/renderer` is the read-only canvas package. Editing lives in the
 > separate `@openmaic/editor` package, which depends on this renderer.
@@ -107,6 +107,11 @@ cancellation and the 500 ms timeout. An element with outside list markers
 also returns no entry because the browser does not expose the marker bounds.
 Other elements in the batch can still be measured. A fallback font can produce a valid
 measurement for the current environment.
+
+Use `measureClassroomTextMetrics(slide, ids, signal)` to also receive
+`{ naturalHeight }` for stable horizontal text with outside list markers.
+Only results with `'left' in result` include all four overflow distances.
+Missing distances are unknown. The same font, stability and cleanup checks apply.
 
 ### `<SlideCanvas slide effects? renderImage? renderVideo? onElementClick? scale? background? />`
 
@@ -253,7 +258,7 @@ import '@openmaic/renderer/fonts.css';
 
 Slides whose fonts were picked in `@openmaic/editor`'s default picker name the
 Google Fonts versions of those typefaces (`Noto Sans SC`, `Noto Serif SC`,
-`LXGW WenKai`, `ZCOOL KuaiLe`). To render them, also import the opt-in alias
+`LXGW WenKai`, `Long Cang`). To render them, also import the opt-in alias
 sheet, which maps those names onto the same files:
 
 ```ts

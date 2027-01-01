@@ -40,6 +40,7 @@
  * the course ends the run in the deletion's own transaction (see the
  * owner-bound document store); a worker executing it loses its lease.
  */
+import { reconcileSettledSlideVideoPlaceholders } from '@/lib/server/agent-runtime/generate-video';
 import { ModelAuthorizationError } from '@/lib/server/model-config/model-authorization';
 import { audioFailureKind, isVoiceUnavailableCode } from '@/lib/audio/provider-error';
 import { isAbortError } from '@openmaic/generation';
@@ -216,10 +217,26 @@ const AGENT_AVATARS = [
 /** The preset agents a learner has before choosing any (the browser's settings default). */
 export const DEFAULT_PRESET_AGENT_IDS = ['default-1', 'default-2', 'default-3'];
 
-/** The topic a stage is named after until the outline names the course. */
-function topicFromRequirement(requirement: string): string {
-  const trimmed = requirement.trim();
-  return trimmed.length <= 500 ? trimmed : trimmed.substring(0, 500).trim() + '...';
+const FALLBACK_TOPIC_MAX = 60;
+
+/**
+ * The topic a stage is named after until the outline names the course. A
+ * pasted requirement can be paragraphs of Markdown; the fallback is a name,
+ * so it takes the first line that carries text, without its Markdown
+ * decoration, and caps it.
+ */
+export function topicFromRequirement(requirement: string): string {
+  const line = requirement
+    .split(/\r?\n/)
+    .map((raw) =>
+      raw.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, '').replace(/[`*_~|]/g, ' '),
+    )
+    .map((text) => text.replace(/\s+/g, ' ').trim())
+    .find((text) => /[\p{L}\p{N}]/u.test(text));
+  if (!line) return '';
+  return line.length <= FALLBACK_TOPIC_MAX
+    ? line
+    : line.slice(0, FALLBACK_TOPIC_MAX - 3).trimEnd() + '...';
 }
 
 /** The learner profile line the actions step reads. */
@@ -236,7 +253,6 @@ export function runRequirements(input: GenerationRunInput, webSearch: boolean): 
     ...(input.learnerProfile?.bio ? { userBio: input.learnerProfile.bio } : {}),
     ...(webSearch ? { webSearch: true } : {}),
     ...(input.interactive ? { interactiveMode: true } : {}),
-    ...(input.taskEngine ? { taskEngineMode: true } : {}),
   };
 }
 
@@ -382,15 +398,26 @@ export async function executeGenerationRun(
   // Resolved only for a hook: the execution resolves it again itself.
   const currentOwnerId = hostNeedsCurrentOwner() ? await currentOwnerOf(run.ownerId) : run.ownerId;
   const result = await runGenerationExecution(
-    {
-      kind: 'generation-run',
-      runId: run.id,
-      ownerId: run.ownerId,
-      currentOwnerId,
-      ...(run.stageId ? { stageId: run.stageId } : {}),
-      attributes: run.hostAttributes ?? {},
-      takeover,
-    },
+    run.input.chatVideo
+      ? {
+          kind: 'agent-session',
+          sessionId: run.input.chatVideo.sessionId,
+          attempt: run.input.chatVideo.attempt,
+          ownerId: run.ownerId,
+          currentOwnerId,
+          stageId: run.stageId!,
+          attributes: run.hostAttributes ?? {},
+          takeover,
+        }
+      : {
+          kind: 'generation-run',
+          runId: run.id,
+          ownerId: run.ownerId,
+          currentOwnerId,
+          ...(run.stageId ? { stageId: run.stageId } : {}),
+          attributes: run.hostAttributes ?? {},
+          takeover,
+        },
     () => executeClaimedRun(claim, options),
   );
   if (result.ran) return result.value;
@@ -521,7 +548,7 @@ async function executeClaimedRun(
     sceneIndex: number,
     contentSignal: AbortSignal,
   ): Promise<SceneContentResult> => {
-    const { outlines, languageDirective, taskEngineMode } = outline();
+    const { outlines, languageDirective } = outline();
     const stepId = sceneStepId(sceneIndex, 'content');
     const research = output<ResearchOutput>('research');
     return withRouteRetry(
@@ -534,14 +561,9 @@ async function executeClaimedRun(
               ...materialImages(),
               agents: agents().agents.agents,
               languageDirective,
-              // The first scene is generated with the session's requirements;
-              // the classroom generates the rest with the task-engine flag only.
+              // The first scene is generated with the session's requirements.
               requirements:
-                sceneIndex === 0
-                  ? runRequirements(input, research?.webSearch === true)
-                  : taskEngineMode
-                    ? ({ taskEngineMode: true } as UserRequirements)
-                    : undefined,
+                sceneIndex === 0 ? runRequirements(input, research?.webSearch === true) : undefined,
             },
             { log, signal: callSignal },
           ),
@@ -994,7 +1016,19 @@ async function executeClaimedRun(
     const scene: Scene = structuredClone(actions.scene) as Scene;
     const target = await services.narrationTarget(owner);
     if (!target) {
-      await appendScene(sceneIndex, stepId, scene);
+      const browserNative = (await services.isBrowserNativeNarration?.(owner)) ?? false;
+      const unvoiced = browserNative
+        ? 0
+        : (scene.actions ?? []).filter(
+            (action): action is SpeechAction =>
+              action.type === 'speech' && !!action.text?.trim() && !action.audioId?.trim(),
+          ).length;
+      if (unvoiced > 0) {
+        log.warn(
+          `run ${run.id}: ${stepId} left ${unvoiced} speech clip(s) unvoiced (no TTS target)`,
+        );
+      }
+      await appendScene(sceneIndex, stepId, scene, unvoiced);
       return;
     }
     scene.actions = splitLongSpeechActions(scene.actions || [], target.providerId);
@@ -1248,7 +1282,21 @@ async function executeClaimedRun(
     writeChain = next.catch(() => undefined);
     return next;
   };
-  const mediaItems = (): RunMediaItem[] => (run.outline ? mediaItemsOf(run.outline.outlines) : []);
+  const mediaItems = (): RunMediaItem[] =>
+    input.chatVideo
+      ? [
+          {
+            request: {
+              type: 'video',
+              elementId: input.chatVideo.ref,
+              prompt: input.chatVideo.options.prompt,
+            },
+            sceneIndex: 0,
+          },
+        ]
+      : run.outline
+        ? mediaItemsOf(run.outline.outlines)
+        : [];
   const mediaCheckpoint = (elementId: string) =>
     steps.get(mediaStepId(elementId)) as GenerationRunMediaCheckpoint | undefined;
   const courseExists = () => steps.has(sceneStepId(0, 'narration'));
@@ -1367,13 +1415,28 @@ async function executeClaimedRun(
           mutate: (scene) => {
             if (!scene) return null;
             const next = structuredClone(scene) as Scene;
+            if (input.chatVideo && next.content.type === 'slide') {
+              const media = { src: checkpoint.assetId, poster: checkpoint.posterAssetId };
+              const canvas = reconcileSettledSlideVideoPlaceholders(
+                stageId,
+                next.content.canvas,
+                new Map([[elementId, media]]),
+              );
+              if (canvas !== next.content.canvas) {
+                next.content.canvas = canvas;
+                return next;
+              }
+            }
             return placeInScene(next, elementId, checkpoint) ? next : null;
           },
         });
       }
-      if (placed) {
-        // Placed before an interruption, with nothing left to write: done now.
-        if (candidates.length === 0) {
+      // The agent may insert the placeholder after completion. Keep the
+      // allocation for that write, subject to the usual pending asset TTL.
+      if (placed || input.chatVideo) {
+        // An insertion can also have reconciled the result between the read
+        // and the mutation. There was no page write to commit it with.
+        if (!placed || candidates.length === 0) {
           await commit({ step: { id: mediaStepId(elementId), output: checkpoint }, events });
         }
         steps.set(mediaStepId(elementId), checkpoint);
@@ -1410,7 +1473,8 @@ async function executeClaimedRun(
   };
 
   /** Where stored media goes: the generated scenes, or a completed course as it is now. */
-  const placeInto = () => (run.state === 'completed' ? placeIntoCurrentCourse : placeMedia);
+  const placeInto = () =>
+    run.state === 'completed' || input.chatVideo ? placeIntoCurrentCourse : placeMedia;
 
   /**
    * Place stored bytes, counting the placements that fail: the bytes stay
@@ -1561,6 +1625,7 @@ async function executeClaimedRun(
           },
           stageId: run.stageId!,
           outline: outline(),
+          chatVideo: input.chatVideo,
           items: mediaItems(),
           steps,
           commit,
@@ -1767,12 +1832,12 @@ async function executeClaimedRun(
   };
 
   /**
-   * A paused or completed run claimed for its media: generate what is queued
+   * A run claimed for its media alone: generate what is queued
    * (or resume a video's wait), then give the run up as it was; or, when a
    * step Retry made it executable meanwhile, go on with it ('resume').
    */
   const executeMediaOnly = async (): Promise<RunExecutionOutcome | 'resume'> => {
-    const settled = run.state as 'paused' | 'completed';
+    const settled = run.state as 'paused' | 'completed' | 'ended';
     try {
       if (run.stageId && (await isRunCourseDeleted(run.stageId))) {
         await end(run.stageId);
@@ -1810,7 +1875,7 @@ async function executeClaimedRun(
       if (lane.running) await lane.running;
     }
   };
-  if (run.state === 'paused' || run.state === 'completed') {
+  if (run.state === 'paused' || run.state === 'completed' || input.chatVideo) {
     const outcome = await executeMediaOnly();
     if (outcome !== 'resume') return outcome;
   }

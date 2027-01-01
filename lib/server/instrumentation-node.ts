@@ -3,6 +3,7 @@
  * Next waits for register(), so the schedules must not block on database I/O.
  */
 import { startBackgroundWorkers, type BackgroundWorkers } from './runtime/workers';
+import { closeClassroomHosts } from './native-chat/classroom-host';
 import type { ExitHold } from '@/lib/server/exit-hold';
 import { closeRequestListeners, httpCloseGraceMs } from '@/lib/server/request-drain';
 
@@ -92,11 +93,15 @@ export async function registerNode(
         ['Course import runner', workers.courseImportRunner],
         ['Course export runner', workers.courseExportRunner],
         ['Learning lifecycle', workers.learningLifecycle],
+        ['Guided project recovery', workers.guidedRecovery],
       ] as const;
-      await Promise.all([
+      const drainListeners = () =>
         closeRequestListeners().catch((error) =>
           console.error('[instrumentation] Closing the open requests failed', error),
-        ),
+        );
+      await Promise.all([
+        drainListeners(),
+        closeClassroomHosts(),
         ...draining.map(async ([name, worker]) => {
           try {
             await worker?.stop();
@@ -146,6 +151,8 @@ export async function registerNode(
       }
       await workers.checkpointSchedule?.stop();
       await workers.teachingWatchdog?.stop();
+      // A worker can queue a final host write after the first drain saw no work.
+      await drainListeners();
       const connectionString = process.env.DATABASE_URL?.trim();
       if (connectionString) {
         try {

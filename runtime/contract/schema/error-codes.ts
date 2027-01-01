@@ -25,6 +25,7 @@ export const ERROR_CODES = {
   IDEMPOTENCY_KEY_REUSED: 'generic',
   OWNER_RETIRED: 'copy',
   OWNER_BUSY: 'copy',
+  COOKIES_NOT_KEPT: 'copy',
   CONFLICT: 'generic',
 
   // Courses and folders.
@@ -65,6 +66,7 @@ export const ERROR_CODES = {
 
   // Project studies. The workbench uses the code and optional reason.
   PBL_BACKGROUND_ACCESS_REQUIRED: 'generic',
+  PBL_HISTORY_CONFLICT: 'generic',
   PBL_BUSY: 'generic',
   PBL_NOT_FOUND: 'generic',
   PBL_PACKAGE_INVALID: 'generic',
@@ -158,7 +160,7 @@ export const ERROR_CODES = {
   ACTIVE_RUN_LIMIT: 'copy',
   RUN_STATE_CONFLICT: 'generic',
   GENERATION_FAILED: 'generic',
-  QWEN_VC_RECLONE_REQUIRED: 'generic',
+  QWEN_VC_RECLONE_REQUIRED: 'copy',
   CONTENT_SENSITIVE: 'generic',
   MEDIA_PLACEMENT_FAILED: 'generic',
   TASK_CONNECTION_CHANGED: 'generic',
@@ -191,12 +193,6 @@ export const ERROR_CODES = {
   TRANSCRIPTION_FAILED: 'generic',
   ASR_INPUT_TOO_LARGE: 'generic',
   VOICE_CONTEXT_REQUIRED: 'generic',
-
-  // Buying from a plan.
-  RECONNECT: 'generic',
-  PHONE_REQUIRED: 'generic',
-  AGREEMENTS_CHANGED: 'generic',
-  NOT_ON_SALE: 'generic',
 } as const satisfies Record<string, 'copy' | 'generic'>;
 
 export type ErrorCode = keyof typeof ERROR_CODES;

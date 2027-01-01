@@ -96,7 +96,7 @@ import {
   type MaterialSeed,
 } from './compose-extras';
 import { insertSkillHandle, seedSlashQuery } from '@/lib/workbench/composer-skills';
-import { useComposerDraft, type UnsentMessage } from './use-composer-draft';
+import { useComposerDraft, useMenuDismissal, type UnsentMessage } from './use-composer-draft';
 import { useInlineMentions } from './use-inline-mentions';
 import {
   expandMentions,
@@ -416,6 +416,8 @@ export function WorkbenchChat({
     seededCourse,
     seededAsk,
   } = composer;
+  useMenuDismissal(draft, slashDismissed, setSlashDismissed);
+  useMenuDismissal(draft, mentionDismissed, setMentionDismissed);
   const reportCaret = useCallback(
     (next: number, besideChip: boolean) => {
       setCaret(next);
@@ -865,7 +867,16 @@ export function WorkbenchChat({
   }, [chat, sessionId]);
 
   // At the end of the transcript, once it is this conversation's.
-  const unsent = !catchingUp && ownerAttached ? composer.fields.unsent : NO_UNSENT;
+  const failed = !catchingUp && ownerAttached ? composer.fields.unsent : NO_UNSENT;
+  const unsent = useMemo(() => {
+    if (!failed.length) return failed;
+    // The event can arrive before the POST fails, or later on replay.
+    const accepted = new Set<string>();
+    for (const node of chat) {
+      if (node.kind === 'user' && node.clientRequestId) accepted.add(node.clientRequestId);
+    }
+    return failed.filter((message) => !accepted.has(message.command.key));
+  }, [chat, failed]);
   useEffect(() => {
     for (const message of unsent) shownUnsent.current.add(message);
   }, [unsent]);
@@ -1622,7 +1633,7 @@ export function WorkbenchChat({
               >
                 {shownChat.length > 0 ? (
                   <ChatTimeline
-                    sessionId={sessionId}
+                    sessionId={retainedTranscript ? retainedTranscript.sessionId : sessionId}
                     chat={shownChat}
                     plan={displayedPlan}
                     turnActive={live}

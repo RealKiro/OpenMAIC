@@ -86,6 +86,7 @@ const SENDERS: Record<string, string> = {
   'lib/model-settings/provider-checks.ts': IN_BROWSER,
   'lib/orchestration/registry/client.ts': IN_BROWSER,
   'lib/owner-settings/stores.ts': IN_BROWSER,
+  'lib/pbl/study-client.ts': IN_BROWSER,
   'lib/pdf/alidocmind-client.ts': 'the SDK signs and sends, inside `serviceSdkCall`',
   'lib/pdf/pdf-providers.ts': 'downloads the images of a parsed document from their storage',
   'lib/persistence/asset-byte-store.ts': "the deployment's own object storage",
@@ -162,7 +163,6 @@ const TRANSPORT_USERS: Record<string, { calledBy: string } | { reason: string }>
   'lib/pdf/olive-document.ts': { calledBy: 'lib/pdf/pdf-providers.ts' },
   'lib/pdf/pdf-providers.ts': { calledBy: 'lib/pdf/pdf-providers.ts' },
   'lib/server/agent-runtime/generate-image.ts': { calledBy: 'lib/server/media/image-registry.ts' },
-  'lib/server/agent-runtime/generate-video.ts': { calledBy: 'lib/server/media/video-registry.ts' },
   'lib/server/agent-runtime/interactive-runtime.ts': RENDERER,
   'lib/server/agent-runtime/scene-preview.ts': RENDERER,
   'lib/server/audio-provider-fetch.ts': TRANSPORT,
@@ -188,7 +188,6 @@ const TRANSPORT_USERS: Record<string, { calledBy: string } | { reason: string }>
   'lib/server/model-config/provider-checks.ts': { calledBy: 'lib/server/media/image-registry.ts' },
   'lib/server/model-fetch.ts': { reason: 'lists the models of a provider' },
   'lib/server/plan-accounts/oauth.ts': { reason: 'signs in to a plan' },
-  'lib/server/plan-accounts/olive-checkout.ts': { reason: 'buys a plan' },
   'lib/server/plan-status/index.ts': { reason: 'reads the balance of a plan' },
   'lib/server/provider-fetch.ts': TRANSPORT,
   'lib/server/provider-result-fetch.ts': TRANSPORT,
@@ -200,7 +199,7 @@ const TRANSPORT_USERS: Record<string, { calledBy: string } | { reason: string }>
   'lib/web-fetch/providers/kimi.ts': { calledBy: 'lib/server/agent-runtime/fetch-url.ts' },
   ...Object.fromEntries(
     [
-      ...['baidu', 'bocha', 'brave', 'claude', 'deepseek', 'doubao', 'exa', 'firecrawl', 'jina'],
+      ...['bocha', 'claude', 'deepseek', 'doubao', 'exa', 'firecrawl', 'jina'],
       ...['kimi', 'minimax', 'olive', 'searxng', 'tavily'],
     ].map((name) => [`lib/web-search/${name}.ts`, { calledBy: 'lib/web-search/index.ts' }]),
   ),
