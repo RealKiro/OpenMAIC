@@ -1,0 +1,26 @@
+# GHCR pull-only override for the OpenMAIC Compose deployment.
+#
+# docker compose automatically merges this file on top of docker-compose.yml
+# (docker-compose.override.yml is a standard merge file). It replaces the
+# upstream build sections with a prebuilt GHCR image, so a `docker compose
+# up` never builds locally: the app and the Runtime both pull
+# ghcr.io/realkiro/openmaic instead.
+#
+# This file is fork-only; upstream never touches it, so pulling upstream
+# cannot raise conflicts here again.
+#
+# Tags and pull behavior are configurable through environment variables:
+#   OPENMAIC_IMAGE        default ghcr.io/realkiro/openmaic:latest
+#   OPENMAIC_PULL_POLICY  default always (use missing to keep a local image)
+#
+# The optional render-service keeps its local build section from the base
+# file; upstream publishes no image for it.
+
+services:
+  openmaic:
+    image: ${OPENMAIC_IMAGE:-ghcr.io/realkiro/openmaic:latest}
+    pull_policy: ${OPENMAIC_PULL_POLICY:-always}
+
+  runtime:
+    image: ${OPENMAIC_IMAGE:-ghcr.io/realkiro/openmaic:latest}
+    pull_policy: ${OPENMAIC_PULL_POLICY:-always}
