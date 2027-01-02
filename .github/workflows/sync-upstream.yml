@@ -1,25 +1,39 @@
 name: Sync upstream and publish
 
-# Runs daily at 06:00 Beijing time (cron is UTC: 22:00 UTC = 06:00 +08:00).
+# Keeps this fork aligned with upstream (THU-MAIC/OpenMAIC) and its GHCR image
+# fresh:
 #
-# 1. Fetches upstream (THU-MAIC/OpenMAIC) and merges it into main.
-#    - No new upstream commits: nothing to merge; an extra GHCR build is still
-#      dispatched so the daily image is refreshed (no-op unless base layers change).
-#    - Merge succeeds and pushes: the "Publish main image to GHCR" workflow
-#      fires from the push itself; the explicit dispatch below is skipped.
+# 1. Fetches upstream and merges upstream/main into main.
+#    - No new upstream commits: nothing to merge.
+#    - Merge succeeds: the merge commit is pushed to main.
 #    - Merge conflicts: the merge is aborted, the run fails in the Actions tab,
 #      and manual resolution in a local clone is required.
+# 2. Dispatches "Publish main image to GHCR" for the resulting main, every run.
 #
-# No extra secret is needed: GITHUB_TOKEN with contents:write can push to the
-# fork it belongs to and call a workflow in the same repository.
+# The image build is always dispatched explicitly: a push made with the
+# repository's GITHUB_TOKEN does not trigger `push` workflows, so the merge
+# push alone would never start a build.
+#
+# Triggers:
+#   - schedule: 06:00 Asia/Shanghai daily (cron is UTC: 22:00 UTC = 06:00 +08:00).
+#     GitHub may delay scheduled runs at times of high load.
+#   - workflow_dispatch: manual run from the Actions tab or the API.
+#   - repository_dispatch (type: sync-upstream): external scheduler calling the
+#     API with a token, as a fallback when scheduled runs do not fire.
+#
+# No extra secret is needed: GITHUB_TOKEN with contents:write pushes to the fork
+# it belongs to, and actions:write dispatches a workflow in the same repository.
 
 on:
   schedule:
     - cron: "0 22 * * *"   # 06:00 Asia/Shanghai daily
   workflow_dispatch:
+  repository_dispatch:
+    types: [sync-upstream]
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: sync-upstream
@@ -40,7 +54,7 @@ jobs:
       - name: Add upstream remote and fetch
         run: |
           git remote add upstream https://github.com/THU-MAIC/OpenMAIC.git
-          git fetch upstream main --tags --prune
+          git fetch upstream main
 
       - name: Merge upstream/main and push
         id: merge
@@ -48,7 +62,7 @@ jobs:
           set -euo pipefail
           echo "pushed=false" >> "$GITHUB_OUTPUT"
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "Already up to date with upstream/main; nothing to merge."
             exit 0
@@ -58,14 +72,19 @@ jobs:
             git merge --abort || true
             exit 1
           fi
-          git push origin main
+          git push origin HEAD:main
           echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "Pushed the merge of upstream/main to main."
 
-      # A push to main triggers publish-ghcr.yml on its own. Dispatch an extra
-      # build only on no-op days so the image is refreshed daily regardless.
-      - name: Dispatch GHCR build on no-op days
-        if: steps.merge.outputs.pushed == 'false'
+  # Runs after every sync, merged or not, so the image is rebuilt daily.
+  publish:
+    needs: sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch the GHCR image build for main
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run publish-ghcr.yml --ref main --repo "$GITHUB_REPOSITORY"
-
+        run: |
+          set -euo pipefail
+          gh workflow run publish-ghcr.yml --ref main --repo "$GITHUB_REPOSITORY"
+          echo "Dispatched publish-ghcr.yml for main (merge pushed: ${{ needs.sync.outputs.pushed }})."
