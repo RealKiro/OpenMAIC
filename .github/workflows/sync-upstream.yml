@@ -9,6 +9,8 @@ name: Sync upstream and publish
 #    - Merge conflicts: the merge is aborted, the run fails in the Actions tab,
 #      and manual resolution in a local clone is required.
 # 2. Dispatches "Publish main image to GHCR" for the resulting main, every run.
+# 3. Disables any other workflow that is active (upstream adds its own CI and
+#    publishing jobs, which this fork does not use).
 #
 # The image build is always dispatched explicitly: a push made with the
 # repository's GITHUB_TOKEN does not trigger `push` workflows, so the merge
@@ -88,3 +90,23 @@ jobs:
           set -euo pipefail
           gh workflow run publish-ghcr.yml --ref main --repo "$GITHUB_REPOSITORY"
           echo "Dispatched publish-ghcr.yml for main (merge pushed: ${{ needs.sync.outputs.pushed }})."
+
+  # Upstream workflows that appear through a merge start out active; only the
+  # two fork workflows stay on. Disabled here is a GitHub-side setting, so it
+  # changes no file and cannot conflict with upstream.
+  tidy:
+    needs: sync
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Disable workflows this fork does not use
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          keep=" .github/workflows/publish-ghcr.yml .github/workflows/sync-upstream.yml "
+          gh workflow list --all --limit 100 --json path,state \
+            --jq '.[] | select(.state == "active") | .path' \
+          | while IFS= read -r path; do
+            case "$keep" in *" $path "*) ;; *) gh workflow disable "$path" && echo "Disabled $path" ;; esac
+          done

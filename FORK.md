@@ -27,3 +27,5 @@ docker compose pull && docker compose up -d
 ## 同步上游
 
 `Sync upstream and publish` 每天北京时间 06:00 运行：有新的上游提交时合并并推送到 `main`，随后总是派发一次 `Publish main image to GHCR`。合并出现冲突时，该次运行会失败并中止合并，需要在本机手动解决。
+
+fork 里只启用 `Publish main image to GHCR` 和 `Sync upstream and publish` 两个工作流。上游自己的 CI、发布和议题提醒类工作流已停用；上游合并进来新的工作流时，同步工作流会自动把它停用。这是 GitHub 侧的开关，不改动任何文件。
