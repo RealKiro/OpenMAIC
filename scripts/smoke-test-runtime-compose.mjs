@@ -105,9 +105,6 @@ try {
   ]);
   const service = {
     image,
-    // The base Compose file pulls the app image from GHCR; this smoke run uses
-    // the locally built CI image named above instead.
-    pull_policy: 'never',
     extra_hosts: ['model.internal:host-gateway'],
     volumes: ['./openmaic.yml:/app/openmaic.yml:ro'],
   };

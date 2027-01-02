@@ -50,7 +50,6 @@ yarn-error.log*
 # env files
 .env*
 !.env.example
-!.env.example.zh-CN
 
 # server provider config (contains API keys)
 server-providers.yml

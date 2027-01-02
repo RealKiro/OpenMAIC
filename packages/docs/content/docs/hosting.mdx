@@ -28,7 +28,7 @@ To reach it from other machines, protect it first:
    first start (for an existing volume, see
    [PostgreSQL password](#postgresql-password)).
 3. Publish on the network address:
-   `OPENMAIC_PUBLISH_ADDRESS=0.0.0.0 docker compose up -d`.
+   `OPENMAIC_PUBLISH_ADDRESS=0.0.0.0 docker compose up -d --build`.
 
 These Compose-level variables (`OPENMAIC_PUBLISH_ADDRESS`, `OPENMAIC_PORT` for
 the host port, `PERSISTENCE_POSTGRES_PASSWORD`) come from your shell or a `.env`
